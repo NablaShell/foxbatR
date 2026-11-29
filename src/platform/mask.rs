@@ -274,7 +274,6 @@ pub fn hit_test_scene(
 mod tests {
     use super::*;
     use crate::platform::{OverlayFrameData, OverlayLayer, OverlayTrackDraw};
-    use std::sync::Arc;
 
     fn solid_rect_rgba(w: u32, h: u32, rx: u32, ry: u32, rw: u32, rh: u32) -> Vec<u8> {
         let mut buf = vec![0u8; (w * h * 4) as usize];
@@ -311,13 +310,7 @@ mod tests {
         let rgba = solid_rect_rgba(16, 16, 0, 0, 16, 16);
         let mask = AlphaMask::from_rgba(16, 16, &rgba, DEFAULT_ALPHA_THRESHOLD, 8);
         let assets = vec![Some(OverlayAssetFrames::from_frames(vec![
-            OverlayFrameData {
-                w: 16,
-                h: 16,
-                rgba: Arc::from(rgba),
-                delay_ms: 33,
-                mask,
-            },
+            OverlayFrameData::from_rgba(16, 16, &rgba, 33, mask),
         ]))];
         let scene = OverlayScene {
             enabled: true,
@@ -352,20 +345,24 @@ mod tests {
         let full = solid_rect_rgba(16, 16, 0, 0, 16, 16);
         let ring = solid_rect_rgba(16, 16, 0, 0, 4, 4);
         let assets = vec![
-            Some(OverlayAssetFrames::from_frames(vec![OverlayFrameData {
-                w: 16,
-                h: 16,
-                rgba: Arc::from(full.clone()),
-                delay_ms: 33,
-                mask: AlphaMask::from_rgba(16, 16, &full, DEFAULT_ALPHA_THRESHOLD, 4),
-            }])),
-            Some(OverlayAssetFrames::from_frames(vec![OverlayFrameData {
-                w: 16,
-                h: 16,
-                rgba: Arc::from(ring.clone()),
-                delay_ms: 33,
-                mask: AlphaMask::from_rgba(16, 16, &ring, DEFAULT_ALPHA_THRESHOLD, 4),
-            }])),
+            Some(OverlayAssetFrames::from_frames(vec![
+                OverlayFrameData::from_rgba(
+                    16,
+                    16,
+                    &full,
+                    33,
+                    AlphaMask::from_rgba(16, 16, &full, DEFAULT_ALPHA_THRESHOLD, 4),
+                ),
+            ])),
+            Some(OverlayAssetFrames::from_frames(vec![
+                OverlayFrameData::from_rgba(
+                    16,
+                    16,
+                    &ring,
+                    33,
+                    AlphaMask::from_rgba(16, 16, &ring, DEFAULT_ALPHA_THRESHOLD, 4),
+                ),
+            ])),
         ];
         let scene = OverlayScene {
             enabled: true,

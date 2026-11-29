@@ -8,7 +8,22 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Lang;
 use crate::settings::config_dir;
+
+fn default_speed() -> f32 {
+    1.0
+}
+
+/// Sprite-sheet slicing parameters saved for objects imported from a static image.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpriteSheetParams {
+    pub cols: u32,
+    pub rows: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_count: Option<usize>,
+    pub frame_delay_ms: u32,
+}
 
 /// One pack/character placed on the desktop overlay scene.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,8 +36,12 @@ pub struct OverlayInstance {
     pub paused: bool,
     pub position: [f32; 2],
     pub scale: f32,
+    #[serde(default = "default_speed")]
+    pub speed: f32,
     pub click_through: bool,
     pub z_order: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sprite_sheet: Option<SpriteSheetParams>,
 }
 
 impl Default for OverlayInstance {
@@ -35,8 +54,10 @@ impl Default for OverlayInstance {
             paused: false,
             position: [960.0, 540.0],
             scale: 1.0,
+            speed: default_speed(),
             click_through: false,
             z_order: 0,
+            sprite_sheet: None,
         }
     }
 }
@@ -45,6 +66,8 @@ impl Default for OverlayInstance {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SceneState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<Lang>,
     pub objects: Vec<OverlayInstance>,
 }
 
@@ -140,6 +163,7 @@ mod tests {
         let path = dir.join("scene_state.json");
 
         let state = SceneState {
+            lang: Some(Lang::Ru),
             objects: vec![
                 OverlayInstance {
                     id: "pet-1".to_string(),
@@ -149,8 +173,15 @@ mod tests {
                     paused: false,
                     position: [420.5, 310.0],
                     scale: 1.25,
+                    speed: 1.75,
                     click_through: false,
                     z_order: 2,
+                    sprite_sheet: Some(SpriteSheetParams {
+                        cols: 2,
+                        rows: 2,
+                        frame_count: Some(3),
+                        frame_delay_ms: 80,
+                    }),
                 },
                 OverlayInstance {
                     id: "pet-2".to_string(),
@@ -160,8 +191,10 @@ mod tests {
                     paused: true,
                     position: [1280.0, 720.0],
                     scale: 0.75,
+                    speed: 0.5,
                     click_through: true,
                     z_order: -1,
+                    sprite_sheet: None,
                 },
             ],
         };
@@ -173,5 +206,27 @@ mod tests {
         assert_eq!(loaded.next_z_order(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_state_defaults_missing_speed_to_one() {
+        let json = r#"{
+            "objects": [
+                {
+                    "id": "legacy-1",
+                    "name": "Legacy",
+                    "pack_path": "/tmp/legacy.mdaa",
+                    "enabled": true,
+                    "paused": false,
+                    "position": [100.0, 200.0],
+                    "scale": 1.0,
+                    "click_through": false,
+                    "z_order": 0
+                }
+            ]
+        }"#;
+        let loaded: SceneState = serde_json::from_str(json).expect("valid legacy JSON");
+        assert_eq!(loaded.objects.len(), 1);
+        assert_eq!(loaded.objects[0].speed, 1.0);
     }
 }

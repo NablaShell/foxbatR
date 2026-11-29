@@ -271,21 +271,23 @@ impl ViewportFallbackBackend {
                         }
 
                         if let Some(chroma) = track.chroma_key.filter(|c| c.enabled) {
-                            painter.add(egui_wgpu::Callback::new_paint_callback(
-                                rect,
-                                ChromaSpriteCallback {
-                                    viewport_hash: vp_hash,
-                                    track_index: track.track_index,
+                            if let Some(rgba) = frame.decompress_rgba() {
+                                painter.add(egui_wgpu::Callback::new_paint_callback(
                                     rect,
-                                    frame_key: (generation, asset_idx, track.frame_index),
-                                    w: frame.w,
-                                    h: frame.h,
-                                    rgba: Arc::clone(&frame.rgba),
-                                    opacity: snapshot.opacity,
-                                    chroma,
-                                    target_format,
-                                },
-                            ));
+                                    ChromaSpriteCallback {
+                                        viewport_hash: vp_hash,
+                                        track_index: track.track_index,
+                                        rect,
+                                        frame_key: (generation, asset_idx, track.frame_index),
+                                        w: frame.w,
+                                        h: frame.h,
+                                        rgba: Arc::from(rgba),
+                                        opacity: snapshot.opacity,
+                                        chroma,
+                                        target_format,
+                                    },
+                                ));
+                            }
                         } else if let Some(tex) =
                             asset.egui_texture(ui.ctx(), generation, asset_idx, track.frame_index)
                         {

@@ -13,6 +13,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Ve
 
 use crate::audio::AudioEngine;
 use crate::capture::{self, CaptureReceiver, CaptureSender, CaptureSpec, MonitorInfo};
+use crate::i18n::{tr, Lang, TextKey};
 use crate::matcher;
 use crate::mdaa::{self, AssetFrame, MatchCfg, Meta, Pack, RefMode, ScoreMode};
 use crate::platform::scheduler::{self, AnimTiming};
@@ -21,7 +22,7 @@ use crate::platform::{
     OverlayScene, OverlayTrackDraw,
 };
 use crate::runtime::{self, LiveState, PackRuntime, RunOpts, SoundEvent};
-use crate::scene::{OverlayInstance, SceneState};
+use crate::scene::{OverlayInstance, SceneState, SpriteSheetParams};
 use crate::settings::Settings;
 
 const ACCENT: Color32 = Color32::from_rgb(120, 205, 255);
@@ -37,6 +38,7 @@ const SCREEN_BG: Color32 = Color32::from_rgb(13, 15, 20);
 enum Tab {
     Preview,
     SceneObjects,
+    Workshop,
     Details,
     AssetPrep,
     Log,
@@ -59,9 +61,16 @@ enum OverlayTrackOwner {
     },
 }
 
+#[derive(Default)]
+struct AnimTextureState {
+    texture: Option<egui::TextureHandle>,
+    current_frame: Option<usize>,
+    scratch_rgba: Vec<u8>,
+}
+
 struct AnimAsset {
     frames: Vec<AssetFrame>,
-    textures: Vec<egui::TextureHandle>,
+    tex_state: std::sync::Mutex<AnimTextureState>,
     timing: AnimTiming,
 }
 
@@ -70,6 +79,34 @@ struct LoadedPack {
     assets: Vec<Option<AnimAsset>>,
     overlay_assets: Arc<Vec<Option<OverlayAssetFrames>>>,
     asset_generation: u64,
+}
+
+struct SpriteSheetImportUi {
+    open: bool,
+    path: Option<PathBuf>,
+    cols: u32,
+    rows: u32,
+    use_frame_count: bool,
+    frame_count: usize,
+    use_fps: bool,
+    fps: f32,
+    delay_ms: u32,
+}
+
+impl Default for SpriteSheetImportUi {
+    fn default() -> Self {
+        Self {
+            open: false,
+            path: None,
+            cols: 4,
+            rows: 4,
+            use_frame_count: false,
+            frame_count: 16,
+            use_fps: true,
+            fps: 12.0,
+            delay_ms: 83,
+        }
+    }
 }
 
 pub struct AnimaApp {
@@ -102,14 +139,17 @@ pub struct AnimaApp {
     next_asset_gen: u64,
     overlay_host: OverlayHost,
     ai_prep: crate::ai_ui::AssetPrepState,
+    workshop: crate::workshop::WorkshopState,
 
     scene_state: SceneState,
+    lang: Lang,
     scene_runtimes: HashMap<String, SceneObjectRuntime>,
     scene_asset_map: HashMap<String, Vec<Option<usize>>>,
     overlay_track_owners: Vec<OverlayTrackOwner>,
     combined_assets_dirty: bool,
     drag_save_pending: bool,
     pack_anim_started_at: Option<Instant>,
+    sprite_import: SpriteSheetImportUi,
 }
 
 impl AnimaApp {
@@ -139,7 +179,9 @@ impl AnimaApp {
         let overlay_host = OverlayHost::new(ctx, target_format);
 
         let settings = Settings::load();
-        let scene_state = SceneState::load();
+        let mut scene_state = SceneState::load();
+        let lang = scene_state.lang.unwrap_or_else(Lang::detect_from_env);
+        scene_state.lang = Some(lang);
         let audio = AudioEngine::new();
         let mut app = Self {
             audio,
@@ -166,13 +208,16 @@ impl AnimaApp {
             next_asset_gen: 1,
             overlay_host,
             ai_prep: crate::ai_ui::AssetPrepState::new(),
+            workshop: crate::workshop::WorkshopState::new(),
             scene_state,
+            lang,
             scene_runtimes: HashMap::new(),
             scene_asset_map: HashMap::new(),
             overlay_track_owners: Vec::new(),
             combined_assets_dirty: true,
             drag_save_pending: false,
             pack_anim_started_at: None,
+            sprite_import: SpriteSheetImportUi::default(),
         };
         app.refresh_monitors();
 
@@ -294,10 +339,15 @@ impl AnimaApp {
                 self.settings.last_pack = Some(path.to_string_lossy().into_owned());
                 self.settings.save();
                 self.reload_matching_scene_objects(&path);
-                if add_to_scene_if_missing
-                    && !self.scene_state.objects.iter().any(|o| o.pack_path == path)
-                {
-                    if let Some(pack) = self.pack.as_ref() {
+                let is_apng_overlay = anima_ai::is_animated_apng_file(&path);
+                if add_to_scene_if_missing {
+                    if let Some(existing_idx) =
+                        self.scene_state.objects.iter().position(|o| o.pack_path == path)
+                    {
+                        if is_apng_overlay && !self.scene_state.objects[existing_idx].enabled {
+                            self.set_scene_object_enabled(existing_idx, true);
+                        }
+                    } else if let Some(pack) = self.pack.as_ref() {
                         let position = self.initial_position_for_pack(&pack.rt);
                         let id = self.scene_state.next_id(&pack.rt.name);
                         let name = if pack.rt.name.is_empty() {
@@ -314,8 +364,10 @@ impl AnimaApp {
                             paused: false,
                             position,
                             scale: 1.0,
+                            speed: 1.0,
                             click_through: false,
                             z_order,
+                            sprite_sheet: None,
                         };
                         let ov_clone: Vec<Option<OverlayAssetFrames>> =
                             pack.overlay_assets.iter().cloned().collect();
@@ -330,6 +382,10 @@ impl AnimaApp {
                             },
                         );
                         self.scene_state.objects.push(inst);
+                        if is_apng_overlay {
+                            self.settings.overlay_enabled = true;
+                            self.settings.save();
+                        }
                         self.scene_state.save();
                     }
                 }
@@ -357,7 +413,14 @@ impl AnimaApp {
 
     fn open_dialog(&mut self, ctx: &egui::Context) {
         let mut dialog = rfd::FileDialog::new()
-            .add_filter("Anima pack (*.mdaa, *.zip)", &["mdaa", "zip"])
+            .add_filter(
+                "Анимации и паки (*.mdaa, *.zip, *.gif, *.apng, *.png, *.webp, *.mof)",
+                &["mdaa", "zip", "gif", "apng", "png", "webp", "mof"],
+            )
+            .add_filter(
+                "Анимации (*.gif, *.apng, *.png, *.webp, *.mof)",
+                &["gif", "apng", "png", "webp", "mof"],
+            )
             .add_filter("All files", &["*"]);
         if let Some(dir) = self.dialog_start_dir() {
             dialog = dialog.set_directory(dir);
@@ -748,7 +811,18 @@ impl AnimaApp {
             return;
         }
         let extra_assets = self.assets_path.as_deref();
-        match mdaa::load_pack(&inst.pack_path, extra_assets) {
+        let load_res = if let Some(params) = inst.sprite_sheet.as_ref() {
+            mdaa::load_sprite_sheet_pack(
+                &inst.pack_path,
+                params.cols,
+                params.rows,
+                params.frame_count,
+                params.frame_delay_ms,
+            )
+        } else {
+            mdaa::load_pack(&inst.pack_path, extra_assets)
+        };
+        match load_res {
             Ok(raw) => {
                 let (rt, raw_assets) = runtime::build_runtime(raw);
                 let overlay_assets: Vec<Option<OverlayAssetFrames>> = raw_assets
@@ -793,8 +867,31 @@ impl AnimaApp {
     }
 
     fn add_scene_object(&mut self, path: PathBuf) {
+        self.add_scene_object_internal(path, None);
+    }
+
+    fn add_sprite_sheet_object(&mut self, path: PathBuf, params: SpriteSheetParams) {
+        self.add_scene_object_internal(path, Some(params));
+    }
+
+    fn add_scene_object_internal(
+        &mut self,
+        path: PathBuf,
+        sprite_sheet: Option<SpriteSheetParams>,
+    ) {
         let extra_assets = self.assets_path.as_deref();
-        match mdaa::load_pack(&path, extra_assets) {
+        let load_res = if let Some(params) = sprite_sheet.as_ref() {
+            mdaa::load_sprite_sheet_pack(
+                &path,
+                params.cols,
+                params.rows,
+                params.frame_count,
+                params.frame_delay_ms,
+            )
+        } else {
+            mdaa::load_pack(&path, extra_assets)
+        };
+        match load_res {
             Ok(raw) => {
                 let (rt, raw_assets) = runtime::build_runtime(raw);
                 let overlay_assets: Vec<Option<OverlayAssetFrames>> = raw_assets
@@ -817,8 +914,10 @@ impl AnimaApp {
                     paused: false,
                     position,
                     scale: 1.0,
+                    speed: 1.0,
                     click_through: false,
                     z_order,
+                    sprite_sheet,
                 };
                 self.scene_runtimes.insert(
                     id,
@@ -982,10 +1081,16 @@ impl AnimaApp {
             let active_live = matches_active_pack
                 && self.state.running
                 && rt_obj.rt.has_usable_regions();
-            let anim_speed = self
+            let base_anim_speed = self
                 .settings
                 .anim_speed_override
                 .unwrap_or(rt_obj.rt.anim_speed);
+            let inst_speed = if inst.speed.is_finite() {
+                inst.speed.clamp(0.1, 5.0)
+            } else {
+                1.0
+            };
+            let anim_speed = base_anim_speed * inst_speed;
             let inst_scale = (self.settings.overlay_scale * inst.scale).clamp(0.05, 10.0);
 
             let base0 = rt_obj
@@ -1145,6 +1250,7 @@ impl AnimaApp {
     // ------------------------------------------------------------------
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         egui::Panel::top("topbar")
             .frame(
                 egui::Frame::NONE
@@ -1161,13 +1267,13 @@ impl AnimaApp {
                     );
                     ui.separator();
 
-                    if ui.button("Open pack…").clicked() {
+                    if ui.button(tr(lang, TextKey::OpenPack)).clicked() {
                         let ctx = ui.ctx().clone();
                         self.open_dialog(&ctx);
                     }
                     if ui
-                        .button("Folder…")
-                        .on_hover_text("Load an unpacked pack directory")
+                        .button(tr(lang, TextKey::Folder))
+                        .on_hover_text(tr(lang, TextKey::FolderHover))
                         .clicked()
                     {
                         let ctx = ui.ctx().clone();
@@ -1175,7 +1281,7 @@ impl AnimaApp {
                     }
                     let can_reload = self.pack_path.is_some();
                     if ui
-                        .add_enabled(can_reload, egui::Button::new("Reload"))
+                        .add_enabled(can_reload, egui::Button::new(tr(lang, TextKey::Reload)))
                         .clicked()
                     {
                         if let Some(path) = self.pack_path.clone() {
@@ -1185,33 +1291,35 @@ impl AnimaApp {
                     }
 
                     let assets_label = match &self.assets_path {
-                        Some(path) => format!("Assets: {}", short_path(path)),
-                        None => "Assets…".to_string(),
+                        Some(path) => format!(
+                            "{}: {}",
+                            lang.pick("Assets", "Ассеты"),
+                            short_path(path)
+                        ),
+                        None => tr(lang, TextKey::Assets).to_string(),
                     };
                     let mut pick_assets_file = false;
                     let mut pick_assets_dir = false;
                     let mut clear_assets = false;
                     ui.menu_button(assets_label, |ui| {
-                        if ui.button("Archive or file…").clicked() {
+                        if ui.button(tr(lang, TextKey::ArchiveOrFile)).clicked() {
                             pick_assets_file = true;
                             ui.close();
                         }
-                        if ui.button("Folder…").clicked() {
+                        if ui.button(tr(lang, TextKey::Folder)).clicked() {
                             pick_assets_dir = true;
                             ui.close();
                         }
                         if self.assets_path.is_some() {
                             ui.separator();
-                            if ui.button("Clear").clicked() {
+                            if ui.button(tr(lang, TextKey::Clear)).clicked() {
                                 clear_assets = true;
                                 ui.close();
                             }
                         }
                     })
                     .response
-                    .on_hover_text(
-                        "Extra archive/folder with assets and sounds the pack cannot find itself",
-                    );
+                    .on_hover_text(tr(lang, TextKey::AssetsHover));
                     if pick_assets_file {
                         let ctx = ui.ctx().clone();
                         self.choose_assets(&ctx, false);
@@ -1229,7 +1337,11 @@ impl AnimaApp {
 
                     let now = self.now_ms();
                     let running = self.state.running;
-                    let run_label = if running { "Stop" } else { "Run" };
+                    let run_label = if running {
+                        tr(lang, TextKey::Stop)
+                    } else {
+                        tr(lang, TextKey::Run)
+                    };
                     let run_color = if running { RED } else { GREEN };
                     if ui
                         .add(
@@ -1247,7 +1359,8 @@ impl AnimaApp {
                     if ui
                         .add_enabled(
                             self.pack.is_some(),
-                            egui::Button::new("Test 3s").fill(AMBER.gamma_multiply(0.2)),
+                            egui::Button::new(tr(lang, TextKey::Test3s))
+                                .fill(AMBER.gamma_multiply(0.2)),
                         )
                         .clicked()
                     {
@@ -1255,21 +1368,30 @@ impl AnimaApp {
                     }
 
                     ui.separator();
-                    ui.checkbox(&mut self.settings.overlay_enabled, "Overlay");
-                    ui.checkbox(&mut self.settings.audio_enabled, "Audio");
+                    ui.checkbox(&mut self.settings.overlay_enabled, tr(lang, TextKey::Overlay));
+                    ui.checkbox(&mut self.settings.audio_enabled, tr(lang, TextKey::Audio));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let (text, color) = status_label(&self.state);
+                        let lang_btn_label = format!("🌐 {}", lang.code());
+                        if ui
+                            .add(egui::Button::new(RichText::new(lang_btn_label).small().strong()))
+                            .on_hover_text(tr(lang, TextKey::LangToggleTooltip))
+                            .clicked()
+                        {
+                            self.lang = self.lang.toggle();
+                            self.scene_state.lang = Some(self.lang);
+                            self.scene_state.save();
+                        }
+                        let (text, color) = status_label(&self.state, lang);
                         status_badge(ui, text, color);
                         if let Some(pack) = self.pack.as_ref() {
-                            ui.label(
-                                RichText::new(format!(
-                                    "best {:.0}% · th {:.0}%",
-                                    self.state.best * 100.0,
-                                    self.opts.threshold(&pack.rt) * 100.0
-                                ))
-                                .color(DIM),
-                            );
+                            let best_pct = self.state.best * 100.0;
+                            let th_pct = self.opts.threshold(&pack.rt) * 100.0;
+                            let summary = match lang {
+                                Lang::En => format!("best {best_pct:.0}% · th {th_pct:.0}%"),
+                                Lang::Ru => format!("лучш. {best_pct:.0}% · порог {th_pct:.0}%"),
+                            };
+                            ui.label(RichText::new(summary).color(DIM));
                         }
                     });
                 });
@@ -1277,6 +1399,7 @@ impl AnimaApp {
     }
 
     fn bottom_panel(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         egui::Panel::bottom("activity")
             .frame(
                 egui::Frame::NONE
@@ -1286,15 +1409,15 @@ impl AnimaApp {
             .exact_size(118.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Activity").strong());
-                    ui.label(RichText::new("· newest first").small().color(DIM));
+                    ui.label(RichText::new(tr(lang, TextKey::Activity)).strong());
+                    ui.label(RichText::new(tr(lang, TextKey::NewestFirst)).small().color(DIM));
                 });
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if self.state.events.is_empty() {
-                            ui.label(RichText::new("No events yet.").color(DIM));
+                            ui.label(RichText::new(tr(lang, TextKey::NoEventsYet)).color(DIM));
                         }
                         for event in self.state.events.iter().rev() {
                             ui.label(RichText::new(event).monospace().size(11.5).color(DIM));
@@ -1323,15 +1446,14 @@ impl AnimaApp {
     }
 
     fn sidebar_contents(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         let Some(pack) = self.pack.as_ref() else {
             ui.add_space(8.0);
-            ui.label(RichText::new("No pack loaded").strong());
+            ui.label(RichText::new(tr(lang, TextKey::NoPackLoaded)).strong());
             ui.label(
-                RichText::new(
-                    "Open a .mdaa/.zip pack or a pack folder, or drop one onto the window.",
-                )
-                .color(DIM)
-                .small(),
+                RichText::new(tr(lang, TextKey::DropPackHint))
+                    .color(DIM)
+                    .small(),
             );
             return;
         };
@@ -1344,22 +1466,26 @@ impl AnimaApp {
         ui.label(RichText::new(&pack.rt.id).small().color(DIM));
         if let Some(path) = &self.assets_path {
             ui.label(
-                RichText::new(format!("assets: {}", short_path(path)))
-                    .small()
-                    .color(ACCENT),
+                RichText::new(format!(
+                    "{}: {}",
+                    lang.pick("assets", "ассеты"),
+                    short_path(path)
+                ))
+                .small()
+                .color(ACCENT),
             )
             .on_hover_text(path.display().to_string());
         }
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let (text, color) = status_label(&self.state);
+            let (text, color) = status_label(&self.state, lang);
             status_badge(ui, text, color);
-            ui.label(
-                RichText::new(format!("{} triggers", self.state.fired_count))
-                    .color(DIM)
-                    .small(),
-            );
+            let trig_txt = match lang {
+                Lang::En => format!("{} triggers", self.state.fired_count),
+                Lang::Ru => format!("срабатываний: {}", self.state.fired_count),
+            };
+            ui.label(RichText::new(trig_txt).color(DIM).small());
         });
         ui.add(
             egui::ProgressBar::new(if self.state.running {
@@ -1369,22 +1495,29 @@ impl AnimaApp {
             })
             .fill(score_color(best, threshold))
             .text(
-                RichText::new(format!(
-                    "{:.0}%  (threshold {:.0}%)",
-                    best * 100.0,
-                    threshold * 100.0
-                ))
+                RichText::new(match lang {
+                    Lang::En => format!("{:.0}%  (threshold {:.0}%)", best * 100.0, threshold * 100.0),
+                    Lang::Ru => format!("{:.0}%  (порог {:.0}%)", best * 100.0, threshold * 100.0),
+                })
                 .size(11.0),
             )
             .desired_height(16.0),
         );
         ui.label(
-            RichText::new(format!(
-                "matcher {:?} · {} fps · {} tracks",
-                pack.rt.cfg.mode,
-                pack.rt.fps,
-                pack.rt.tracks.len()
-            ))
+            RichText::new(match lang {
+                Lang::En => format!(
+                    "matcher {:?} · {} fps · {} tracks",
+                    pack.rt.cfg.mode,
+                    pack.rt.fps,
+                    pack.rt.tracks.len()
+                ),
+                Lang::Ru => format!(
+                    "матчер {:?} · {} fps · {} треков",
+                    pack.rt.cfg.mode,
+                    pack.rt.fps,
+                    pack.rt.tracks.len()
+                ),
+            })
             .small()
             .color(DIM),
         );
@@ -1395,11 +1528,17 @@ impl AnimaApp {
         }
         if let Some(err) = &self.capture_error {
             ui.add_space(4.0);
-            ui.colored_label(AMBER, format!("capture: {err}"));
+            ui.colored_label(
+                AMBER,
+                format!("{}: {err}", lang.pick("capture", "захват")),
+            );
         }
         if let Some(err) = &self.monitor_error {
             ui.add_space(4.0);
-            ui.colored_label(AMBER, format!("displays: {err}"));
+            ui.colored_label(
+                AMBER,
+                format!("{}: {err}", lang.pick("displays", "дисплеи")),
+            );
         }
 
         ui.add_space(8.0);
@@ -1407,7 +1546,7 @@ impl AnimaApp {
         ui.add_space(4.0);
 
         // --- regions ------------------------------------------------------
-        ui.label(RichText::new("Regions").strong());
+        ui.label(RichText::new(tr(lang, TextKey::Regions)).strong());
         struct RegionRow {
             enabled: bool,
             name: String,
@@ -1466,8 +1605,18 @@ impl AnimaApp {
                             .fill(fill)
                             .text(
                                 RichText::new(match row.score {
-                                    Some(s) => format!("{:.0}%  {} frames", s * 100.0, row.frames),
-                                    None => format!("no score · {} frames", row.frames),
+                                    Some(s) => format!(
+                                        "{:.0}%  {} {}",
+                                        s * 100.0,
+                                        row.frames,
+                                        lang.pick("frames", "кадр.")
+                                    ),
+                                    None => format!(
+                                        "{} · {} {}",
+                                        lang.pick("no score", "нет оценки"),
+                                        row.frames,
+                                        lang.pick("frames", "кадр.")
+                                    ),
                                 })
                                 .size(10.0),
                             )
@@ -1482,7 +1631,7 @@ impl AnimaApp {
         ui.add_space(4.0);
 
         // --- tracks -------------------------------------------------------
-        ui.label(RichText::new("Tracks").strong());
+        ui.label(RichText::new(tr(lang, TextKey::Tracks)).strong());
         struct TrackRow {
             name: String,
             visible: bool,
@@ -1507,7 +1656,7 @@ impl AnimaApp {
                             .map(|f| format!("{}x{}", f.w, f.h))
                             .unwrap_or_else(|| "?".into())
                     })
-                    .unwrap_or_else(|| "missing".into());
+                    .unwrap_or_else(|| tr(lang, TextKey::TrackMissing).into());
                 TrackRow {
                     name: t.name.clone(),
                     visible: live.visible,
@@ -1524,17 +1673,27 @@ impl AnimaApp {
             ui.horizontal(|ui| {
                 let color = if row.visible { GREEN } else { DIM };
                 ui.label(
-                    RichText::new(if row.visible { "on" } else { "off" })
-                        .small()
-                        .color(color),
+                    RichText::new(if row.visible {
+                        tr(lang, TextKey::TrackOn)
+                    } else {
+                        tr(lang, TextKey::TrackOff)
+                    })
+                    .small()
+                    .color(color),
                 );
                 ui.vertical(|ui| {
                     ui.label(RichText::new(&row.name).size(12.0).strong());
                     ui.label(
-                        RichText::new(format!(
-                            "{} · {} actions · {} frames @ {:.0},{:.0}",
-                            row.asset, row.actions, row.frames, row.cx, row.cy
-                        ))
+                        RichText::new(match lang {
+                            Lang::En => format!(
+                                "{} · {} actions · {} frames @ {:.0},{:.0}",
+                                row.asset, row.actions, row.frames, row.cx, row.cy
+                            ),
+                            Lang::Ru => format!(
+                                "{} · {} действ. · {} кадр. @ {:.0},{:.0}",
+                                row.asset, row.actions, row.frames, row.cx, row.cy
+                            ),
+                        })
                         .small()
                         .color(DIM),
                     );
@@ -1542,11 +1701,16 @@ impl AnimaApp {
             });
         }
         if track_rows.is_empty() {
-            ui.label(RichText::new("No animation tracks.").color(DIM).small());
+            ui.label(
+                RichText::new(tr(lang, TextKey::NoAnimTracks))
+                    .color(DIM)
+                    .small(),
+            );
         }
     }
 
     fn central(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -1556,16 +1720,19 @@ impl AnimaApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let prev_tab = self.tab;
+                    let scene_label = format!(
+                        "{} ({})",
+                        tr(lang, TextKey::TabScene),
+                        self.scene_state.objects.len()
+                    );
                     for (tab, label) in [
-                        (Tab::Preview, "Preview"),
-                        (
-                            Tab::SceneObjects,
-                            &format!("Объекты на экране ({})", self.scene_state.objects.len()),
-                        ),
-                        (Tab::Details, "Pack"),
-                        (Tab::AssetPrep, "Asset Prep / AI"),
-                        (Tab::Log, "Log"),
-                        (Tab::Settings, "Settings"),
+                        (Tab::Preview, tr(lang, TextKey::TabPreview)),
+                        (Tab::SceneObjects, scene_label.as_str()),
+                        (Tab::Workshop, tr(lang, TextKey::TabWorkshop)),
+                        (Tab::Details, tr(lang, TextKey::TabPack)),
+                        (Tab::AssetPrep, tr(lang, TextKey::TabAiStudio)),
+                        (Tab::Log, tr(lang, TextKey::TabLog)),
+                        (Tab::Settings, tr(lang, TextKey::TabSystem)),
                     ] {
                         if ui.selectable_label(self.tab == tab, label).clicked() {
                             self.tab = tab;
@@ -1580,10 +1747,13 @@ impl AnimaApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(pack) = self.pack.as_ref() {
                             if !pack.rt.warnings.is_empty() {
-                                ui.colored_label(
-                                    AMBER,
-                                    format!("{} warning(s)", pack.rt.warnings.len()),
-                                );
+                                let w_msg = match lang {
+                                    Lang::En => format!("{} warning(s)", pack.rt.warnings.len()),
+                                    Lang::Ru => {
+                                        format!("предупреждений: {}", pack.rt.warnings.len())
+                                    }
+                                };
+                                ui.colored_label(AMBER, w_msg);
                             }
                         }
                     });
@@ -1592,6 +1762,7 @@ impl AnimaApp {
                 match self.tab {
                     Tab::Preview => self.preview_ui(ui),
                     Tab::SceneObjects => self.scene_objects_ui(ui),
+                    Tab::Workshop => self.workshop_ui(ui),
                     Tab::Details => self.details_ui(ui),
                     Tab::AssetPrep => self.asset_prep_ui(ui),
                     Tab::Log => self.log_ui(ui),
@@ -1601,10 +1772,24 @@ impl AnimaApp {
     }
 
     fn scene_objects_ui(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         ui.horizontal_wrapped(|ui| {
-            if ui.button("+ Добавить объект (.mdaa / .zip)…").clicked() {
+            if ui.button(tr(lang, TextKey::AddObjectBtn)).clicked() {
                 let mut dialog = rfd::FileDialog::new()
-                    .add_filter("Anima pack (*.mdaa, *.zip)", &["mdaa", "zip"])
+                    .add_filter(
+                        lang.pick(
+                            "Animations & packs (*.mdaa, *.zip, *.gif, *.apng, *.png, *.webp, *.mof)",
+                            "Анимации и паки (*.mdaa, *.zip, *.gif, *.apng, *.png, *.webp, *.mof)",
+                        ),
+                        &["mdaa", "zip", "gif", "apng", "png", "webp", "mof"],
+                    )
+                    .add_filter(
+                        lang.pick(
+                            "Animations (*.gif, *.apng, *.png, *.webp, *.mof)",
+                            "Анимации (*.gif, *.apng, *.png, *.webp, *.mof)",
+                        ),
+                        &["gif", "apng", "png", "webp", "mof"],
+                    )
                     .add_filter("All files", &["*"]);
                 if let Some(dir) = self.dialog_start_dir() {
                     dialog = dialog.set_directory(dir);
@@ -1613,7 +1798,25 @@ impl AnimaApp {
                     self.add_scene_object(path);
                 }
             }
-            if ui.button("+ Добавить папку…").clicked() {
+            if ui.button(tr(lang, TextKey::ImportSpriteSheetBtn)).clicked() {
+                let mut dialog = rfd::FileDialog::new()
+                    .add_filter(
+                        lang.pick(
+                            "Images (*.png, *.jpg, *.jpeg, *.webp)",
+                            "Изображения (*.png, *.jpg, *.jpeg, *.webp)",
+                        ),
+                        &["png", "jpg", "jpeg", "webp"],
+                    )
+                    .add_filter("All files", &["*"]);
+                if let Some(dir) = self.dialog_start_dir() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(path) = dialog.pick_file() {
+                    self.sprite_import.path = Some(path);
+                    self.sprite_import.open = true;
+                }
+            }
+            if ui.button(tr(lang, TextKey::AddFolderBtn)).clicked() {
                 let mut dialog = rfd::FileDialog::new();
                 if let Some(dir) = self.dialog_start_dir() {
                     dialog = dialog.set_directory(dir);
@@ -1623,18 +1826,18 @@ impl AnimaApp {
                 }
             }
             if let Some(cur_pack) = self.pack_path.clone() {
-                if ui.button("+ Добавить текущий пак").clicked() {
+                if ui.button(tr(lang, TextKey::AddCurrentPackBtn)).clicked() {
                     self.add_scene_object(cur_pack);
                 }
             }
             if !self.scene_state.objects.is_empty() {
                 ui.separator();
-                if ui.button("Включить все").clicked() {
+                if ui.button(tr(lang, TextKey::EnableAll)).clicked() {
                     for i in 0..self.scene_state.objects.len() {
                         self.set_scene_object_enabled(i, true);
                     }
                 }
-                if ui.button("Скрыть все").clicked() {
+                if ui.button(tr(lang, TextKey::HideAll)).clicked() {
                     for i in 0..self.scene_state.objects.len() {
                         self.set_scene_object_enabled(i, false);
                     }
@@ -1642,24 +1845,142 @@ impl AnimaApp {
             }
         });
         ui.label(
-            RichText::new(format!(
-                "Состояние сцены автоматически сохраняется в {}",
-                SceneState::path().display()
-            ))
+            RichText::new(match lang {
+                Lang::En => format!(
+                    "Scene state is automatically saved to {}",
+                    SceneState::path().display()
+                ),
+                Lang::Ru => format!(
+                    "Состояние сцены автоматически сохраняется в {}",
+                    SceneState::path().display()
+                ),
+            })
             .small()
             .color(DIM),
         );
         ui.add_space(6.0);
 
+        if self.sprite_import.open {
+            let mut commit_sprite_sheet: Option<(PathBuf, SpriteSheetParams)> = None;
+            let mut close_sprite_import = false;
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, TextKey::SpriteSheetImportTitle))
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    if let Some(p) = &self.sprite_import.path {
+                        ui.label(RichText::new(short_path(p)).small().color(DIM));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr(lang, TextKey::ColsLabel));
+                    ui.add(
+                        egui::DragValue::new(&mut self.sprite_import.cols)
+                            .range(1..=256)
+                            .speed(1),
+                    );
+                    ui.label(tr(lang, TextKey::RowsLabel));
+                    ui.add(
+                        egui::DragValue::new(&mut self.sprite_import.rows)
+                            .range(1..=256)
+                            .speed(1),
+                    );
+
+                    let max_grid = (self.sprite_import.cols as usize)
+                        .saturating_mul(self.sprite_import.rows as usize)
+                        .max(1);
+                    if self.sprite_import.frame_count > max_grid {
+                        self.sprite_import.frame_count = max_grid;
+                    }
+                    ui.checkbox(
+                        &mut self.sprite_import.use_frame_count,
+                        tr(lang, TextKey::TotalFramesLabel),
+                    );
+                    if self.sprite_import.use_frame_count {
+                        ui.add(
+                            egui::DragValue::new(&mut self.sprite_import.frame_count)
+                                .range(1..=max_grid)
+                                .speed(1),
+                        );
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.sprite_import.use_fps, tr(lang, TextKey::SetViaFps));
+                    if self.sprite_import.use_fps {
+                        ui.label("FPS:");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.sprite_import.fps)
+                                    .range(1.0..=120.0)
+                                    .speed(0.5)
+                                    .fixed_decimals(1),
+                            )
+                            .changed()
+                        {
+                            self.sprite_import.delay_ms =
+                                (1000.0 / self.sprite_import.fps.max(1.0)).round() as u32;
+                        }
+                    } else {
+                        ui.label(tr(lang, TextKey::DelayMsLabel));
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.sprite_import.delay_ms)
+                                    .range(10..=5000)
+                                    .speed(5),
+                            )
+                            .changed()
+                        {
+                            self.sprite_import.fps =
+                                1000.0 / (self.sprite_import.delay_ms.max(10) as f32);
+                        }
+                    }
+
+                    if let Some(path) = self.sprite_import.path.clone() {
+                        if ui.button(tr(lang, TextKey::AddToScene)).clicked() {
+                            let delay_ms = if self.sprite_import.use_fps {
+                                (1000.0 / self.sprite_import.fps.max(1.0)).round() as u32
+                            } else {
+                                self.sprite_import.delay_ms
+                            }
+                            .max(10);
+                            let frame_count = self
+                                .sprite_import
+                                .use_frame_count
+                                .then_some(self.sprite_import.frame_count.max(1));
+                            commit_sprite_sheet = Some((
+                                path,
+                                SpriteSheetParams {
+                                    cols: self.sprite_import.cols.max(1),
+                                    rows: self.sprite_import.rows.max(1),
+                                    frame_count,
+                                    frame_delay_ms: delay_ms,
+                                },
+                            ));
+                            close_sprite_import = true;
+                        }
+                    }
+                    if ui.button(tr(lang, TextKey::Cancel)).clicked() {
+                        close_sprite_import = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            if let Some((path, params)) = commit_sprite_sheet {
+                self.add_sprite_sheet_object(path, params);
+            }
+            if close_sprite_import {
+                self.sprite_import.open = false;
+            }
+        }
+
         if !self.settings.overlay_enabled
             && self.scene_state.objects.iter().any(|o| o.enabled)
         {
             ui.horizontal(|ui| {
-                ui.colored_label(
-                    AMBER,
-                    "Глобальный показ оверлея выключен — включённые объекты скрыты.",
-                );
-                if ui.button("Включить оверлей").clicked() {
+                ui.colored_label(AMBER, tr(lang, TextKey::OverlayDisabledBanner));
+                if ui.button(tr(lang, TextKey::EnableOverlayBtn)).clicked() {
                     self.settings.overlay_enabled = true;
                     self.settings.save();
                 }
@@ -1669,13 +1990,11 @@ impl AnimaApp {
 
         if self.scene_state.objects.is_empty() {
             ui.group(|ui| {
-                ui.label(RichText::new("На сцене пока нет объектов.").strong());
+                ui.label(RichText::new(tr(lang, TextKey::NoSceneObjectsTitle)).strong());
                 ui.label(
-                    RichText::new(
-                        "Нажмите «+ Добавить объект» выше или откройте .mdaa/.zip пак через «Open pack…».",
-                    )
-                    .small()
-                    .color(DIM),
+                    RichText::new(tr(lang, TextKey::NoSceneObjectsHint))
+                        .small()
+                        .color(DIM),
                 );
             });
             return;
@@ -1710,20 +2029,20 @@ impl AnimaApp {
                                 let mut enabled = obj.enabled;
                                 if ui
                                     .checkbox(&mut enabled, "")
-                                    .on_hover_text("Вкл/Выкл объект на экране")
+                                    .on_hover_text(tr(lang, TextKey::ToggleObjectHover))
                                     .changed()
                                 {
                                     toggle_enable = Some((i, enabled));
                                 }
                                 ui.label(RichText::new(&obj.name).strong().size(14.0));
                                 if load_err.is_some() {
-                                    status_badge(ui, "ОШИБКА", RED);
+                                    status_badge(ui, tr(lang, TextKey::BadgeError), RED);
                                 } else if !obj.enabled {
-                                    status_badge(ui, "СКРЫТ", DIM);
+                                    status_badge(ui, tr(lang, TextKey::BadgeHidden), DIM);
                                 } else if obj.paused {
-                                    status_badge(ui, "ПАУЗА", AMBER);
+                                    status_badge(ui, tr(lang, TextKey::BadgePaused), AMBER);
                                 } else {
-                                    status_badge(ui, "АКТИВЕН", GREEN);
+                                    status_badge(ui, tr(lang, TextKey::BadgeActive), GREEN);
                                 }
                                 ui.label(
                                     RichText::new(short_path(&obj.pack_path))
@@ -1738,7 +2057,8 @@ impl AnimaApp {
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new("Удалить").color(RED),
+                                                    RichText::new(tr(lang, TextKey::RemoveBtn))
+                                                        .color(RED),
                                                 )
                                                 .fill(RED.gamma_multiply(0.15)),
                                             )
@@ -1752,9 +2072,9 @@ impl AnimaApp {
 
                             ui.horizontal_wrapped(|ui| {
                                 let pause_label = if obj.paused {
-                                    "▶ Плей"
+                                    tr(lang, TextKey::PlayBtn)
                                 } else {
-                                    "⏸ Пауза"
+                                    tr(lang, TextKey::PauseBtn)
                                 };
                                 if ui.button(pause_label).clicked() {
                                     toggle_pause = Some(i);
@@ -1763,7 +2083,7 @@ impl AnimaApp {
                                 let scale_resp = ui.add(
                                     egui::Slider::new(&mut obj.scale, 0.1..=4.0)
                                         .step_by(0.05)
-                                        .text("Масштаб"),
+                                        .text(tr(lang, TextKey::ScaleSlider)),
                                 );
                                 if scale_resp.drag_stopped()
                                     || (scale_resp.changed() && !scale_resp.dragged())
@@ -1771,7 +2091,32 @@ impl AnimaApp {
                                     save_now = true;
                                 }
 
-                                if ui.button("В центр экрана").clicked() {
+                                let speed_resp = ui.add(
+                                    egui::DragValue::new(&mut obj.speed)
+                                        .speed(0.05)
+                                        .range(0.25..=3.0)
+                                        .prefix(tr(lang, TextKey::SpeedPrefix))
+                                        .suffix("x")
+                                        .fixed_decimals(2),
+                                );
+                                if speed_resp.drag_stopped()
+                                    || (speed_resp.changed() && !speed_resp.dragged())
+                                {
+                                    save_now = true;
+                                }
+                                if ui
+                                    .add_enabled(
+                                        (obj.speed - 1.0).abs() > 0.001,
+                                        egui::Button::new("1.0x").small(),
+                                    )
+                                    .on_hover_text(tr(lang, TextKey::ResetSpeedHover))
+                                    .clicked()
+                                {
+                                    obj.speed = 1.0;
+                                    save_now = true;
+                                }
+
+                                if ui.button(tr(lang, TextKey::CenterOnScreenBtn)).clicked() {
                                     center_idx = Some(i);
                                 }
                             });
@@ -1780,7 +2125,7 @@ impl AnimaApp {
                                 if ui
                                     .checkbox(
                                         &mut obj.click_through,
-                                        "Пропуск кликов (Click-through)",
+                                        tr(lang, TextKey::ClickThrough),
                                     )
                                     .changed()
                                 {
@@ -1788,7 +2133,7 @@ impl AnimaApp {
                                 }
 
                                 ui.separator();
-                                ui.label("Z-order:");
+                                ui.label(tr(lang, TextKey::ZOrderLabel));
                                 let z_resp = ui.add(
                                     egui::DragValue::new(&mut obj.z_order)
                                         .speed(1)
@@ -1805,23 +2150,41 @@ impl AnimaApp {
 
                                 ui.separator();
                                 ui.label(
-                                    RichText::new(format!(
-                                        "Позиция: {:.0}, {:.0}{}",
-                                        obj.position[0],
-                                        obj.position[1],
-                                        if frame_count > 0 {
-                                            format!(" · {frame_count} кадр.")
-                                        } else {
-                                            String::new()
-                                        }
-                                    ))
+                                    RichText::new(match lang {
+                                        Lang::En => format!(
+                                            "Pos: {:.0}, {:.0}{}",
+                                            obj.position[0],
+                                            obj.position[1],
+                                            if frame_count > 0 {
+                                                format!(" · {frame_count} frames")
+                                            } else {
+                                                String::new()
+                                            }
+                                        ),
+                                        Lang::Ru => format!(
+                                            "Позиция: {:.0}, {:.0}{}",
+                                            obj.position[0],
+                                            obj.position[1],
+                                            if frame_count > 0 {
+                                                format!(" · {frame_count} кадр.")
+                                            } else {
+                                                String::new()
+                                            }
+                                        ),
+                                    })
                                     .small()
                                     .color(DIM),
                                 );
                             });
 
                             if let Some(err) = load_err {
-                                ui.colored_label(RED, format!("Ошибка загрузки: {err}"));
+                                ui.colored_label(
+                                    RED,
+                                    format!(
+                                        "{}: {err}",
+                                        lang.pick("Load error", "Ошибка загрузки")
+                                    ),
+                                );
                             }
                         });
                     });
@@ -1845,20 +2208,188 @@ impl AnimaApp {
         }
     }
 
+    fn workshop_ui(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
+        ui.heading("Steam Workshop");
+        ui.label(
+            RichText::new(tr(lang, TextKey::WorkshopSubtitle))
+                .small()
+                .color(DIM),
+        );
+        ui.add_space(8.0);
+
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("SteamCMD:").strong());
+                if let Some(path) = &self.workshop.steamcmd_path {
+                    status_badge(ui, tr(lang, TextKey::SteamCmdFound), GREEN);
+                    ui.label(
+                        RichText::new(path.display().to_string())
+                            .small()
+                            .color(DIM),
+                    );
+                } else {
+                    status_badge(ui, tr(lang, TextKey::SteamCmdNotFound), AMBER);
+                    if ui
+                        .add_enabled(
+                            !self.workshop.busy,
+                            egui::Button::new(tr(lang, TextKey::InstallSteamCmdBtn)),
+                        )
+                        .on_hover_text(tr(lang, TextKey::InstallSteamCmdHover))
+                        .clicked()
+                    {
+                        self.workshop.start_install(ui.ctx(), lang);
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !self.workshop.busy,
+                        egui::Button::new(tr(lang, TextKey::CheckAgainBtn)),
+                    )
+                    .clicked()
+                {
+                    self.workshop.refresh_steamcmd();
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(tr(lang, TextKey::WorkshopItemLabel));
+                let item_resp = ui.add_enabled(
+                    !self.workshop.busy,
+                    egui::TextEdit::singleline(&mut self.workshop.item_input)
+                        .desired_width(320.0)
+                        .hint_text(tr(lang, TextKey::WorkshopItemHint)),
+                );
+                if ui
+                    .add_enabled(
+                        !self.workshop.busy,
+                        egui::Button::new(tr(lang, TextKey::PasteBtn)),
+                    )
+                    .on_hover_text(tr(lang, TextKey::PasteHover))
+                    .clicked()
+                {
+                    if let Some(clip) = crate::workshop::read_clipboard_text() {
+                        self.workshop.apply_pasted_input(&clip);
+                    } else {
+                        self.workshop.status = tr(lang, TextKey::ClipboardEmptyErr).into();
+                        self.workshop.status_is_error = true;
+                    }
+                }
+
+                // Cross-layout Ctrl+V fallback (e.g. Wayland or active Russian keyboard layout)
+                // using physical Key::V when egui did not receive a native Event::Paste.
+                let manual_paste = !self.workshop.busy
+                    && item_resp.has_focus()
+                    && ui.input(|i| {
+                        i.modifiers.command
+                            && i.key_pressed(egui::Key::V)
+                            && !i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                    });
+                if manual_paste {
+                    if let Some(clip) = crate::workshop::read_clipboard_text() {
+                        self.workshop.apply_pasted_input(&clip);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(tr(lang, TextKey::WorkshopAppIdLabel));
+                let app_resp = ui.add_enabled(
+                    !self.workshop.busy,
+                    egui::TextEdit::singleline(&mut self.workshop.app_id_input)
+                        .desired_width(110.0)
+                        .hint_text("3474900"),
+                );
+                let manual_app_paste = !self.workshop.busy
+                    && app_resp.has_focus()
+                    && ui.input(|i| {
+                        i.modifiers.command
+                            && i.key_pressed(egui::Key::V)
+                            && !i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                    });
+                if manual_app_paste {
+                    if let Some(clip) = crate::workshop::read_clipboard_text() {
+                        self.workshop.app_id_input = clip.trim().to_string();
+                    }
+                }
+
+                let can_download = !self.workshop.busy && self.workshop.steamcmd_path.is_some();
+                if ui
+                    .add_enabled(
+                        can_download,
+                        egui::Button::new(RichText::new(tr(lang, TextKey::DownloadAndAddBtn)).strong()),
+                    )
+                    .clicked()
+                {
+                    self.workshop.start_download(ui.ctx(), lang);
+                }
+                if self.workshop.busy {
+                    ui.spinner();
+                }
+            });
+        });
+
+        if !self.workshop.status.is_empty() {
+            ui.add_space(6.0);
+            let color = if self.workshop.status_is_error {
+                RED
+            } else if self.workshop.busy {
+                ACCENT
+            } else {
+                GREEN
+            };
+            ui.colored_label(color, &self.workshop.status);
+        }
+
+        if !self.workshop.logs.is_empty() {
+            ui.add_space(6.0);
+            ui.label(RichText::new(tr(lang, TextKey::SteamCmdLogLabel)).small().color(DIM));
+            egui::Frame::NONE
+                .fill(SCREEN_BG)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(260.0)
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for line in &self.workshop.logs {
+                                ui.label(
+                                    RichText::new(line)
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(205, 212, 224)),
+                                );
+                            }
+                        });
+                });
+        }
+    }
+
     fn asset_prep_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let pack_path = self.pack_path.clone();
+        let lang = self.lang;
         let reload = match self.pack.as_mut() {
             Some(pack) => self.ai_prep.ui(
                 ui,
+                lang,
                 self.target_format,
                 pack_path.as_deref(),
                 Some(&mut pack.rt),
                 Some(pack.overlay_assets.as_ref()),
             ),
-            None => self
-                .ai_prep
-                .ui(ui, self.target_format, pack_path.as_deref(), None, None),
+            None => self.ai_prep.ui(
+                ui,
+                lang,
+                self.target_format,
+                pack_path.as_deref(),
+                None,
+                None,
+            ),
         };
         if let Some(path) = reload {
             self.load_pack(&ctx, path);
@@ -1866,13 +2397,14 @@ impl AnimaApp {
     }
 
     fn preview_ui(&self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         let avail = ui.available_rect_before_wrap();
         let painter = ui.painter_at(avail);
         let Some(pack) = self.pack.as_ref() else {
             painter.text(
                 avail.center(),
                 Align2::CENTER_CENTER,
-                "Open a pack (.mdaa, .zip or folder) to preview it",
+                tr(lang, TextKey::PreviewEmptyHint),
                 FontId::proportional(16.0),
                 DIM,
             );
@@ -1989,7 +2521,7 @@ impl AnimaApp {
             let Some(first) = asset.frames.first() else {
                 continue;
             };
-            let Some(texture) = pick_texture(asset, t_local, anim_speed) else {
+            let Some(texture) = pick_texture(ui.ctx(), asset, i, t_local, anim_speed) else {
                 continue;
             };
             let w = first.w as f32 * scale * self.settings.overlay_scale;
@@ -2007,21 +2539,23 @@ impl AnimaApp {
                     .and_then(|a| a.as_ref())
                     .and_then(|a| a.frame(fi))
                 {
-                    painter.add(egui_wgpu::Callback::new_paint_callback(
-                        rect,
-                        crate::platform::wgpu_renderer::ChromaSpriteCallback {
-                            viewport_hash: 0,
-                            track_index: i,
+                    if let Some(rgba) = ov_frame.decompress_rgba() {
+                        painter.add(egui_wgpu::Callback::new_paint_callback(
                             rect,
-                            frame_key: (pack.asset_generation, i, fi),
-                            w: ov_frame.w,
-                            h: ov_frame.h,
-                            rgba: Arc::clone(&ov_frame.rgba),
-                            opacity: 1.0,
-                            chroma: ChromaKeyParams::from(&ck),
-                            target_format: self.target_format,
-                        },
-                    ));
+                            crate::platform::wgpu_renderer::ChromaSpriteCallback {
+                                viewport_hash: 0,
+                                track_index: i,
+                                rect,
+                                frame_key: (pack.asset_generation, i, fi),
+                                w: ov_frame.w,
+                                h: ov_frame.h,
+                                rgba: Arc::from(rgba),
+                                opacity: 1.0,
+                                chroma: ChromaKeyParams::from(&ck),
+                                target_format: self.target_format,
+                            },
+                        ));
+                    }
                 }
             } else {
                 painter.image(texture.id(), rect, uv, Color32::WHITE);
@@ -2029,7 +2563,7 @@ impl AnimaApp {
         }
 
         // Status chip.
-        let (text, color) = status_label(&self.state);
+        let (text, color) = status_label(&self.state, lang);
         let chip = Rect::from_min_size(
             avail.left_top() + Vec2::new(10.0, 8.0),
             Vec2::new(108.0, 24.0),
@@ -2067,15 +2601,16 @@ impl AnimaApp {
     }
 
     fn log_ui(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         ui.horizontal(|ui| {
-            if ui.button("Clear").clicked() {
+            if ui.button(tr(lang, TextKey::Clear)).clicked() {
                 self.state.events.clear();
             }
-            ui.label(
-                RichText::new(format!("{} events", self.state.events.len()))
-                    .small()
-                    .color(DIM),
-            );
+            let count_txt = match lang {
+                Lang::En => format!("{} events", self.state.events.len()),
+                Lang::Ru => format!("событий: {}", self.state.events.len()),
+            };
+            ui.label(RichText::new(count_txt).small().color(DIM));
         });
         egui::ScrollArea::vertical()
             .stick_to_bottom(true)
@@ -2088,6 +2623,7 @@ impl AnimaApp {
     }
 
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
+        let lang = self.lang;
         let pack_threshold = self
             .pack
             .as_ref()
@@ -2099,23 +2635,24 @@ impl AnimaApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.heading("Matching");
+                ui.heading(tr(lang, TextKey::SettingsMatchingHeading));
                 ui.add_space(4.0);
                 optional_slider(
                     ui,
-                    "Override threshold",
+                    lang,
+                    tr(lang, TextKey::SettingsOverrideThreshold),
                     &mut self.settings.threshold_override,
                     pack_threshold,
                     0.05..=1.0,
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label("Matcher");
+                    ui.label(tr(lang, TextKey::SettingsMatcherLabel));
                     let current = match self.settings.matcher.as_str() {
-                        "ahash" => "aHash (runtime-compatible)",
-                        "enhanced" => "aHash + NCC (robust)",
-                        "sift" => "aHash + NCC (SIFT-like)",
-                        _ => "Pack default",
+                        "ahash" => tr(lang, TextKey::SettingsMatcherAhash),
+                        "enhanced" => tr(lang, TextKey::SettingsMatcherEnhanced),
+                        "sift" => tr(lang, TextKey::SettingsMatcherSift),
+                        _ => tr(lang, TextKey::SettingsMatcherPackDefault),
                     };
                     egui::ComboBox::from_id_salt("matcher")
                         .selected_text(current)
@@ -2123,74 +2660,76 @@ impl AnimaApp {
                             ui.selectable_value(
                                 &mut self.settings.matcher,
                                 "pack".to_string(),
-                                "Pack default",
+                                tr(lang, TextKey::SettingsMatcherPackDefault),
                             );
                             ui.selectable_value(
                                 &mut self.settings.matcher,
                                 "ahash".to_string(),
-                                "aHash (runtime-compatible)",
+                                tr(lang, TextKey::SettingsMatcherAhash),
                             );
                             ui.selectable_value(
                                 &mut self.settings.matcher,
                                 "enhanced".to_string(),
-                                "aHash + NCC (robust)",
+                                tr(lang, TextKey::SettingsMatcherEnhanced),
                             );
                             ui.selectable_value(
                                 &mut self.settings.matcher,
                                 "sift".to_string(),
-                                "aHash + NCC (SIFT-like)",
+                                tr(lang, TextKey::SettingsMatcherSift),
                             );
                         });
                 });
                 ui.label(
-                    RichText::new(
-                        "The reference runtime maps ORB_HASH to aHash-only. \
-                         Enhanced adds zero-mean cross-correlation for HUDs and text.",
-                    )
-                    .small()
-                    .color(DIM),
+                    RichText::new(tr(lang, TextKey::SettingsMatcherNote))
+                        .small()
+                        .color(DIM),
                 );
 
                 ui.add_space(10.0);
                 ui.separator();
-                ui.heading("Timing");
+                ui.heading(tr(lang, TextKey::SettingsTimingHeading));
                 optional_slider(
                     ui,
-                    "Override speed",
+                    lang,
+                    tr(lang, TextKey::SettingsOverrideSpeed),
                     &mut self.settings.speed_override,
                     pack_speed,
                     0.1..=4.0,
                 );
                 optional_slider(
                     ui,
-                    "Override animation speed",
+                    lang,
+                    tr(lang, TextKey::SettingsOverrideAnimSpeed),
                     &mut self.settings.anim_speed_override,
                     pack_anim,
                     0.1..=4.0,
                 );
                 ui.add(
                     egui::Slider::new(&mut self.settings.capture_hz, 2.0..=60.0)
-                        .text("capture rate (Hz)"),
+                        .text(tr(lang, TextKey::SettingsCaptureHz)),
                 );
 
                 ui.add_space(10.0);
                 ui.separator();
-                ui.heading("Overlay");
-                ui.checkbox(&mut self.settings.overlay_enabled, "Show overlay windows");
+                ui.heading(tr(lang, TextKey::SettingsOverlayHeading));
+                ui.checkbox(
+                    &mut self.settings.overlay_enabled,
+                    tr(lang, TextKey::SettingsShowOverlayWindows),
+                );
                 ui.checkbox(
                     &mut self.settings.interactive_overlay,
-                    "Interactive sprite input (hover / click / drag)",
+                    tr(lang, TextKey::SettingsInteractiveOverlay),
                 );
                 ui.checkbox(
                     &mut self.settings.power_save_when_occluded,
-                    "Power-save scheduling when static / occluded",
+                    tr(lang, TextKey::SettingsPowerSave),
                 );
                 ui.checkbox(
                     &mut self.settings.show_region_boxes,
-                    "Draw capture regions on overlay",
+                    tr(lang, TextKey::SettingsDrawRegionBoxes),
                 );
                 ui.horizontal(|ui| {
-                    ui.label("Layer");
+                    ui.label(tr(lang, TextKey::SettingsLayerLabel));
                     let cur_layer = if self.settings.overlay_layer.eq_ignore_ascii_case("top") {
                         "Top"
                     } else {
@@ -2202,38 +2741,48 @@ impl AnimaApp {
                             ui.selectable_value(
                                 &mut self.settings.overlay_layer,
                                 "overlay".to_string(),
-                                "Overlay (above fullscreen)",
+                                tr(lang, TextKey::SettingsLayerOverlayDesc),
                             );
                             ui.selectable_value(
                                 &mut self.settings.overlay_layer,
                                 "top".to_string(),
-                                "Top (below fullscreen)",
+                                tr(lang, TextKey::SettingsLayerTopDesc),
                             );
                         });
                 });
                 ui.add(
                     egui::Slider::new(&mut self.settings.overlay_opacity, 0.0..=1.0)
-                        .text("opacity"),
+                        .text(tr(lang, TextKey::SettingsOpacitySlider)),
                 );
                 ui.add(
                     egui::Slider::new(&mut self.settings.overlay_scale, 0.2..=4.0)
-                        .text("animation scale"),
+                        .text(tr(lang, TextKey::SettingsAnimScaleSlider)),
                 );
 
                 let ov_status = self.overlay_host.status(&self.monitors);
                 ui.label(
-                    RichText::new(format!(
-                        "Backend: {} · {} surface(s)",
-                        ov_status.backend_name, ov_status.surface_count
-                    ))
+                    RichText::new(match lang {
+                        Lang::En => format!(
+                            "Backend: {} · {} surface(s)",
+                            ov_status.backend_name, ov_status.surface_count
+                        ),
+                        Lang::Ru => format!(
+                            "Бэкенд: {} · поверхностей: {}",
+                            ov_status.backend_name, ov_status.surface_count
+                        ),
+                    })
                     .small()
                     .color(ACCENT),
                 );
                 if !ov_status.active_outputs.is_empty() {
                     ui.label(
-                        RichText::new(format!("Outputs: {}", ov_status.active_outputs.join(", ")))
-                            .small()
-                            .color(DIM),
+                        RichText::new(format!(
+                            "{}: {}",
+                            lang.pick("Outputs", "Выходы"),
+                            ov_status.active_outputs.join(", ")
+                        ))
+                        .small()
+                        .color(DIM),
                     );
                 }
                 if let Some(err) = ov_status.last_error {
@@ -2242,64 +2791,86 @@ impl AnimaApp {
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Refresh displays").clicked() {
+                    if ui.button(tr(lang, TextKey::SettingsRefreshDisplays)).clicked() {
                         self.refresh_monitors();
                     }
                     let text = if self.monitors.is_empty() {
-                        "no displays detected".to_string()
+                        tr(lang, TextKey::SettingsNoDisplays).to_string()
                     } else {
-                        format!("{} display(s)", self.monitors.len())
+                        match lang {
+                            Lang::En => format!("{} display(s)", self.monitors.len()),
+                            Lang::Ru => format!("дисплеев: {}", self.monitors.len()),
+                        }
                     };
                     ui.label(RichText::new(text).small().color(DIM));
                 });
 
                 ui.add_space(10.0);
                 ui.separator();
-                ui.heading("Audio");
+                ui.heading(tr(lang, TextKey::SettingsAudioHeading));
                 let audio_status = self.audio.status().err().map(str::to_string);
-                ui.checkbox(&mut self.settings.audio_enabled, "Enable sound effects");
+                ui.checkbox(
+                    &mut self.settings.audio_enabled,
+                    tr(lang, TextKey::SettingsEnableSfx),
+                );
                 ui.add(
                     egui::Slider::new(&mut self.settings.master_volume, 0.0..=1.0)
-                        .text("master volume"),
+                        .text(tr(lang, TextKey::SettingsMasterVolume)),
                 );
                 if let Some(err) = audio_status {
                     ui.colored_label(RED, err);
                 }
                 if let Some(last) = &self.audio.last_played {
                     ui.label(
-                        RichText::new(format!("last: {last}  ({} played)", self.audio.play_count))
-                            .small()
-                            .color(DIM),
+                        RichText::new(match lang {
+                            Lang::En => {
+                                format!("last: {last}  ({} played)", self.audio.play_count)
+                            }
+                            Lang::Ru => {
+                                format!("последний: {last}  (воспроизведений: {})", self.audio.play_count)
+                            }
+                        })
+                        .small()
+                        .color(DIM),
                     );
                 }
 
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Save settings").clicked() {
+                    if ui.button(tr(lang, TextKey::SettingsSaveBtn)).clicked() {
                         self.settings.save();
                     }
-                    if ui.button("Reset to defaults").clicked() {
+                    if ui.button(tr(lang, TextKey::SettingsResetBtn)).clicked() {
                         let last = self.settings.last_pack.clone();
                         self.settings = Settings::default();
                         self.settings.last_pack = last;
                         self.settings.save();
                     }
-                    if ui.button("Close overlays").clicked() {
+                    if ui.button(tr(lang, TextKey::SettingsCloseOverlaysBtn)).clicked() {
                         self.settings.overlay_enabled = false;
                     }
                 });
 
                 ui.add_space(10.0);
                 ui.separator();
-                ui.label(RichText::new("Runtime").strong());
+                ui.label(RichText::new(tr(lang, TextKey::SettingsRuntimeHeading)).strong());
                 ui.label(
-                    RichText::new(format!(
-                        "ticks: {}   triggers: {}   sounds: {}   elapsed: {:.1}s",
-                        self.state.ticks,
-                        self.state.fired_count,
-                        self.audio.play_count,
-                        self.start.elapsed().as_secs_f64()
-                    ))
+                    RichText::new(match lang {
+                        Lang::En => format!(
+                            "ticks: {}   triggers: {}   sounds: {}   elapsed: {:.1}s",
+                            self.state.ticks,
+                            self.state.fired_count,
+                            self.audio.play_count,
+                            self.start.elapsed().as_secs_f64()
+                        ),
+                        Lang::Ru => format!(
+                            "тики: {}   срабатывания: {}   звуки: {}   время: {:.1}с",
+                            self.state.ticks,
+                            self.state.fired_count,
+                            self.audio.play_count,
+                            self.start.elapsed().as_secs_f64()
+                        ),
+                    })
                     .small()
                     .color(DIM),
                 );
@@ -2308,7 +2879,7 @@ impl AnimaApp {
 
     fn pack_summary(&self) -> String {
         let Some(pack) = self.pack.as_ref() else {
-            return "No pack loaded.".to_string();
+            return tr(self.lang, TextKey::NoPackLoadedDot).to_string();
         };
         let rt = &pack.rt;
         let mut out = String::new();
@@ -2437,13 +3008,28 @@ impl AnimaApp {
         });
         if !dropped.is_empty() {
             let mut pack_path = None;
+            let mut scene_adds = Vec::new();
+            let mut media_path = None;
             let mut assets_path = None;
             for path in dropped {
-                if looks_like_pack(&path) {
-                    pack_path.get_or_insert(path);
+                if self.tab == Tab::AssetPrep && is_media_file(&path) {
+                    media_path.get_or_insert(path);
+                } else if looks_like_pack(&path) {
+                    if self.tab == Tab::SceneObjects {
+                        scene_adds.push(path);
+                    } else {
+                        pack_path.get_or_insert(path);
+                    }
                 } else {
                     assets_path.get_or_insert(path);
                 }
+            }
+
+            if let Some(media) = media_path {
+                self.ai_prep.set_input_file(media);
+            }
+            for path in scene_adds {
+                self.add_scene_object(path);
             }
 
             let assets_changed = assets_path.is_some();
@@ -2492,6 +3078,17 @@ impl eframe::App for AnimaApp {
         self.pump_capture(now);
         self.pump_runtime(now);
         let ai_busy = self.ai_prep.poll_background(&ctx);
+        for path in self.workshop.poll() {
+            if let Some(existing_idx) =
+                self.scene_state.objects.iter().position(|o| o.pack_path == path)
+            {
+                if !self.scene_state.objects[existing_idx].enabled {
+                    self.set_scene_object_enabled(existing_idx, true);
+                }
+            } else {
+                self.add_scene_object(path);
+            }
+        }
 
         let (scene, next_overlay_delay) = self.build_overlay_scene();
         let next_frame_due = next_overlay_delay.map(|d| Instant::now() + d);
@@ -2520,7 +3117,7 @@ impl eframe::App for AnimaApp {
                 next_delay = Some(next_delay.map_or(preview_delay, |d| d.min(preview_delay)));
             }
         }
-        if ai_busy {
+        if ai_busy || self.workshop.busy {
             let ai_poll = Duration::from_millis(50);
             next_delay = Some(next_delay.map_or(ai_poll, |d| d.min(ai_poll)));
         }
@@ -2627,37 +3224,77 @@ fn make_asset(ctx: &egui::Context, index: usize, raw: mdaa::RawAsset) -> AnimAss
         .map(|f| mdaa::normalize_frame_delay_ms(f.delay_ms))
         .collect();
     let timing = AnimTiming::from_delays(&delays);
-    let mut textures = Vec::with_capacity(frames.len());
-    for (fi, frame) in frames.iter().enumerate() {
-        let w = frame.w as usize;
-        let h = frame.h as usize;
-        if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
-            continue;
+    let mut state = AnimTextureState::default();
+    if let Some(first) = frames.first() {
+        let w = first.w as usize;
+        let h = first.h as usize;
+        if w > 0 && h > 0 && first.decompress_into(&mut state.scratch_rgba).is_ok() {
+            let expected = w * h * 4;
+            if state.scratch_rgba.len() >= expected {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [w, h],
+                    &state.scratch_rgba[..expected],
+                );
+                state.texture = Some(ctx.load_texture(
+                    format!("asset{index}-live"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+                state.current_frame = Some(0);
+            }
         }
-        let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &frame.rgba);
-        textures.push(ctx.load_texture(
-            format!("asset{index}-frame{fi}"),
-            image,
-            egui::TextureOptions::LINEAR,
-        ));
     }
     AnimAsset {
         frames,
-        textures,
+        tex_state: std::sync::Mutex::new(state),
         timing,
     }
 }
 
-fn pick_texture(asset: &AnimAsset, t_ms: i64, speed: f32) -> Option<egui::TextureHandle> {
-    if asset.textures.is_empty() {
+fn pick_texture(
+    ctx: &egui::Context,
+    asset: &AnimAsset,
+    index: usize,
+    t_ms: i64,
+    speed: f32,
+) -> Option<egui::TextureHandle> {
+    if asset.frames.is_empty() {
         return None;
     }
     let (idx, _) = asset.timing.sample(t_ms, speed);
-    asset
-        .textures
-        .get(idx)
-        .or_else(|| asset.textures.last())
-        .cloned()
+    let fi = idx.min(asset.frames.len() - 1);
+    let mut state = asset.tex_state.lock().ok()?;
+    if state.current_frame == Some(fi) {
+        if let Some(tex) = &state.texture {
+            return Some(tex.clone());
+        }
+    }
+    let frame = &asset.frames[fi];
+    let w = frame.w as usize;
+    let h = frame.h as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let expected = w * h * 4;
+    let state_ref = &mut *state;
+    if frame.decompress_into(&mut state_ref.scratch_rgba).is_err()
+        || state_ref.scratch_rgba.len() < expected
+    {
+        return None;
+    }
+    let image =
+        egui::ColorImage::from_rgba_unmultiplied([w, h], &state_ref.scratch_rgba[..expected]);
+    if let Some(tex) = &mut state_ref.texture {
+        tex.set(image, egui::TextureOptions::LINEAR);
+    } else {
+        state_ref.texture = Some(ctx.load_texture(
+            format!("asset{index}-live"),
+            image,
+            egui::TextureOptions::LINEAR,
+        ));
+    }
+    state_ref.current_frame = Some(fi);
+    state_ref.texture.clone()
 }
 
 fn compute_scores(
@@ -2713,15 +3350,15 @@ fn score_color(score: f32, threshold: f32) -> Color32 {
     }
 }
 
-fn status_label(state: &LiveState) -> (&'static str, Color32) {
+fn status_label(state: &LiveState, lang: Lang) -> (&'static str, Color32) {
     if !state.running {
-        ("STOPPED", DIM)
+        (tr(lang, TextKey::StatusStopped), DIM)
     } else if state.active {
-        ("TRIGGERED", GREEN)
+        (tr(lang, TextKey::StatusTriggered), GREEN)
     } else if state.trigger_ok_count > 0 {
-        ("DETECTING", AMBER)
+        (tr(lang, TextKey::StatusDetecting), AMBER)
     } else {
-        ("ARMED", ACCENT)
+        (tr(lang, TextKey::StatusArmed), ACCENT)
     }
 }
 
@@ -2737,6 +3374,7 @@ fn status_badge(ui: &mut egui::Ui, text: &str, color: Color32) {
 
 fn optional_slider(
     ui: &mut egui::Ui,
+    lang: Lang,
     label: &str,
     value: &mut Option<f32>,
     default: f32,
@@ -2753,9 +3391,12 @@ fn optional_slider(
             }
             None => {
                 ui.label(
-                    RichText::new(format!("pack: {default:.2}"))
-                        .small()
-                        .color(DIM),
+                    RichText::new(format!(
+                        "{}: {default:.2}",
+                        lang.pick("pack", "из пака")
+                    ))
+                    .small()
+                    .color(DIM),
                 );
             }
         }
@@ -2778,9 +3419,11 @@ fn short_path(path: &std::path::Path) -> String {
     }
 }
 
-/// A dropped path is a pack when it is a `.mdaa` archive, a `.zip` (or any
-/// non-media archive) containing `pack.json`, or a folder with a (possibly
-/// wrapped) `pack.json`.  Everything else is treated as an extra assets source.
+/// A dropped path is a pack when it is a `.mdaa` archive, an animated APNG
+/// (`.apng` or `.png` with an `acTL` animation control chunk), a `.zip` (or
+/// any non-media archive) containing `pack.json`, or a folder with a
+/// (possibly wrapped) `pack.json`.  Everything else is treated as an extra
+/// assets source.
 fn looks_like_pack(path: &std::path::Path) -> bool {
     if path.is_dir() {
         return dir_has_pack(path, 1);
@@ -2790,13 +3433,28 @@ fn looks_like_pack(path: &std::path::Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    if ext == "mdaa" {
+    if matches!(ext.as_str(), "mdaa" | "mof" | "gif" | "webp") {
         return true;
+    }
+    if ext == "apng" || ext == "png" {
+        return anima_ai::is_animated_apng_file(path);
     }
     if is_media_ext(&ext) {
         return false;
     }
     zip_has_pack_json(path)
+}
+
+fn is_media_file(path: &std::path::Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    is_media_ext(&ext)
 }
 
 fn is_media_ext(ext: &str) -> bool {
@@ -2869,5 +3527,52 @@ fn region_label(index: usize, region: &runtime::RegionRuntime) -> String {
         format!("region {index}")
     } else {
         region.name.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looks_like_pack_accepts_animated_apng_and_rejects_static_png() {
+        let dir = std::env::temp_dir().join(format!("anima-app-apng-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let apng_path = dir.join("pet.apng");
+        let anim_png_path = dir.join("pet.png");
+        let static_png_path = dir.join("static.png");
+
+        let mut anim_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut anim_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_animated(2, 0).unwrap();
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 255].repeat(4)).unwrap();
+            writer.write_image_data(&[0, 255, 0, 255].repeat(4)).unwrap();
+            writer.finish().unwrap();
+        }
+        let mut static_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut static_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 255].repeat(4)).unwrap();
+            writer.finish().unwrap();
+        }
+
+        std::fs::write(&apng_path, &anim_bytes).unwrap();
+        std::fs::write(&anim_png_path, &anim_bytes).unwrap();
+        std::fs::write(&static_png_path, &static_bytes).unwrap();
+
+        assert!(looks_like_pack(&apng_path));
+        assert!(looks_like_pack(&anim_png_path));
+        assert!(!looks_like_pack(&static_png_path));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

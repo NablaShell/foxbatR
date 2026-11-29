@@ -30,7 +30,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::{BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -45,9 +45,9 @@ use crate::npy::{parse_npy, MAX_NPY_ELEMENTS};
 // ---------------------------------------------------------------------------
 
 /// A single archive member may not declare/unpack more than this.
-pub const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
 /// Total bytes a loader may read from one pack (including repeated reads).
-pub const MAX_TOTAL_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_TOTAL_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Refuse archives with an absurd number of entries.
 pub const MAX_ARCHIVE_ENTRIES: usize = 100_000;
 /// Largest accepted image/animation frame dimension.
@@ -57,7 +57,9 @@ pub const MAX_IMAGE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 /// Largest number of frames decoded from one animation.
 pub const MAX_ANIMATION_FRAMES: usize = 4096;
 /// Total RGBA bytes decoded from one animation.
-pub const MAX_ANIMATION_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_ANIMATION_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Smart downscale cap for playback frames in foxbat (longest side in pixels).
+pub const FOXBAT_MAX_FRAME_SIDE: u32 = 768;
 /// Largest number of cells a sprite sheet may produce.
 pub const MAX_SPRITE_FRAMES: u32 = 4096;
 /// Largest file read from disk next to a pack.
@@ -182,7 +184,7 @@ fn read_file_limited(path: &Path) -> Result<Vec<u8>> {
     let mut file =
         File::open(path).with_context(|| format!("cannot open asset {}", path.display()))?;
     let mut out = Vec::with_capacity(meta.len() as usize);
-    file.by_ref()
+    std::io::Read::by_ref(&mut file)
         .take(MAX_DISK_ASSET_BYTES + 1)
         .read_to_end(&mut out)
         .with_context(|| format!("cannot read asset {}", path.display()))?;
@@ -667,9 +669,71 @@ pub struct Clip {
 pub struct AssetFrame {
     pub w: u32,
     pub h: u32,
-    /// Tightly packed RGBA8.
-    pub rgba: Vec<u8>,
+    /// LZ4-compressed tightly packed RGBA8 (`lz4_flex::block::compress`).
+    pub lz4_compressed: Vec<u8>,
     pub delay_ms: u32,
+}
+
+impl AssetFrame {
+    /// Compress an RGBA8 frame into RAM using LZ4.
+    pub fn from_rgba(w: u32, h: u32, rgba: &[u8], delay_ms: u32) -> Self {
+        Self {
+            w,
+            h,
+            lz4_compressed: lz4_flex::block::compress(rgba),
+            delay_ms,
+        }
+    }
+
+    /// Downscale proportionally to `max_side` if larger, then compress with LZ4.
+    pub fn from_rgba_downscaled(
+        w: u32,
+        h: u32,
+        rgba: Vec<u8>,
+        delay_ms: u32,
+        max_side: u32,
+    ) -> Self {
+        let (out_w, out_h, out_rgba) = if w > max_side || h > max_side {
+            anima_ai::downscale_rgba_max_side(rgba, w, h, max_side)
+        } else {
+            (w, h, rgba)
+        };
+        Self::from_rgba(out_w, out_h, &out_rgba, delay_ms)
+    }
+
+    /// Expected uncompressed RGBA8 byte length (`w * h * 4`).
+    #[inline]
+    pub fn expected_rgba_len(&self) -> usize {
+        (self.w as usize)
+            .saturating_mul(self.h as usize)
+            .saturating_mul(4)
+    }
+
+    /// Decompress this frame's RGBA8 pixels into a reusable `dst` buffer.
+    pub fn decompress_into(&self, dst: &mut Vec<u8>) -> Result<()> {
+        let expected = self.expected_rgba_len();
+        dst.resize(expected, 0);
+        if expected == 0 {
+            return Ok(());
+        }
+        let written = lz4_flex::block::decompress_into(&self.lz4_compressed, dst)
+            .map_err(|e| anyhow::anyhow!("LZ4 frame decompression failed: {e}"))?;
+        if written != expected {
+            bail!(
+                "LZ4 frame size mismatch: decoded {written} bytes, expected {expected} ({}x{})",
+                self.w,
+                self.h
+            );
+        }
+        Ok(())
+    }
+
+    /// Decompress this frame into a newly allocated RGBA8 `Vec<u8>`.
+    pub fn decompress_rgba(&self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.decompress_into(&mut out)?;
+        Ok(out)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -708,6 +772,9 @@ pub fn load_mdaa(path: impl AsRef<Path>) -> Result<RawPack> {
 /// relative path, then by file name.
 pub fn load_pack(path: impl AsRef<Path>, extra_assets: Option<&Path>) -> Result<RawPack> {
     let path = path.as_ref().to_path_buf();
+    if is_standalone_animation_path(&path) && path.is_file() {
+        return load_standalone_animation_pack(path);
+    }
     let mut pack_src = Source::open(&path)?;
     let names = pack_src.names.clone();
     let mut warnings = std::mem::take(&mut pack_src.warnings);
@@ -1586,11 +1653,8 @@ fn validate_asset_frames(frames: &[AssetFrame], source: &str) -> Result<()> {
             .checked_mul(frame.h as u64)
             .and_then(|v| v.checked_mul(4))
             .context("frame size overflow")?;
-        if expected != frame.rgba.len() as u64 {
-            bail!(
-                "{source}: frame buffer has {} bytes, expected {expected}",
-                frame.rgba.len()
-            );
+        if frame.lz4_compressed.is_empty() {
+            bail!("{source}: compressed frame buffer is empty");
         }
         total = total
             .checked_add(expected)
@@ -1621,24 +1685,15 @@ fn decode_asset(source: &str, bytes: &[u8], sprite: Option<&SpriteSheet>) -> Res
         return Ok(decoded);
     }
 
-    if lower.ends_with(".gif") {
-        return Ok(DecodedAsset::new(decode_gif(bytes)?));
-    }
-    if lower.ends_with(".webp") {
-        if let Ok(frames) = decode_webp_animation(bytes) {
-            if !frames.is_empty() {
-                return Ok(DecodedAsset::new(frames));
-            }
-        }
-    }
-    // `.apng` is the explicit extension, but PNGs carrying APNG chunks are
-    // usually named `.png`, so both go through the animation decoder first.
-    if lower.ends_with(".apng") || lower.ends_with(".png") {
-        if let Ok(frames) = decode_apng(bytes) {
-            if !frames.is_empty() {
-                return Ok(DecodedAsset::new(frames));
-            }
-        }
+    if lower.ends_with(".gif")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".apng")
+        || lower.ends_with(".png")
+        || lower.ends_with(".mof")
+    {
+        let frames = anima_ai::decode_animation_asset(bytes, Some(source))?;
+        let frames = convert_ai_frames(frames, source)?;
+        return Ok(DecodedAsset::new(frames));
     }
     if is_video_ext(&lower) {
         let mut warnings = Vec::new();
@@ -1647,12 +1702,13 @@ fn decode_asset(source: &str, bytes: &[u8], sprite: Option<&SpriteSheet>) -> Res
     }
 
     let rgba = decode_static_image(bytes, source)?.to_rgba8();
-    let frame = AssetFrame {
-        w: rgba.width(),
-        h: rgba.height(),
-        rgba: rgba.into_raw(),
-        delay_ms: 33,
-    };
+    let frame = AssetFrame::from_rgba_downscaled(
+        rgba.width(),
+        rgba.height(),
+        rgba.into_raw(),
+        33,
+        FOXBAT_MAX_FRAME_SIDE,
+    );
     validate_asset_frames(std::slice::from_ref(&frame), source)?;
     Ok(DecodedAsset::new(vec![frame]))
 }
@@ -1666,78 +1722,269 @@ pub fn normalize_frame_delay_ms(raw_ms: u32) -> u32 {
     }
 }
 
-/// Collect decoded animation frames into the runner's RGBA asset format.
-fn frames_from_image_frames(frames: Vec<image::Frame>) -> Vec<AssetFrame> {
-    let mut out = Vec::with_capacity(frames.len());
-    for f in frames {
-        let (num, den) = f.delay().numer_denom_ms();
-        let raw_ms = if den == 0 || num == 0 {
-            0
-        } else {
-            (num as f64 / den as f64).round() as u32
-        };
-        let delay = normalize_frame_delay_ms(raw_ms);
-        let buf = f.into_buffer();
-        out.push(AssetFrame {
-            w: buf.width(),
-            h: buf.height(),
-            rgba: buf.into_raw(),
-            delay_ms: delay,
-        });
+fn convert_ai_frames(frames: Vec<anima_ai::AnimationFrame>, source: &str) -> Result<Vec<AssetFrame>> {
+    let out: Vec<AssetFrame> = frames
+        .into_iter()
+        .take(MAX_ANIMATION_FRAMES)
+        .map(|f| {
+            AssetFrame::from_rgba_downscaled(
+                f.w,
+                f.h,
+                f.rgba,
+                normalize_frame_delay_ms(f.delay_ms),
+                FOXBAT_MAX_FRAME_SIDE,
+            )
+        })
+        .collect();
+    validate_asset_frames(&out, source)?;
+    Ok(out)
+}
+
+fn is_standalone_animation_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "apng" | "png" | "gif" | "webp" | "mof"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn build_standalone_raw_pack(path: PathBuf, frames: Vec<AssetFrame>, prefix: &str) -> RawPack {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "overlay".to_string());
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Overlay")
+        .to_string();
+    let pack = Pack {
+        id: format!("{prefix}:{title}"),
+        name: title.clone(),
+        animations: vec![AnimTrack {
+            id: format!("{prefix}-0"),
+            name: title,
+            asset_path: file_name,
+            start_visible: true,
+            interactive: true,
+            draggable: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let source = path.to_string_lossy().into_owned();
+    RawPack {
+        path,
+        pack,
+        meta: Meta::default(),
+        clips: Vec::new(),
+        assets: vec![Some(RawAsset { frames, source })],
+        embedded_sounds: HashMap::new(),
+        warnings: Vec::new(),
     }
-    out
 }
 
-fn collect_image_frames<I>(frames: I, source: &str) -> Result<Vec<AssetFrame>>
-where
-    I: Iterator<Item = image::ImageResult<image::Frame>>,
-{
-    let mut raw = Vec::new();
-    for frame in frames.take(MAX_ANIMATION_FRAMES) {
-        raw.push(frame.with_context(|| format!("cannot decode frame of {source}"))?);
-    }
-    let frames = frames_from_image_frames(raw);
-    validate_asset_frames(&frames, source)?;
-    Ok(frames)
-}
+const FCACHE_MAGIC: &[u8; 8] = b"FCACHE01";
 
-fn decode_gif(bytes: &[u8]) -> Result<Vec<AssetFrame>> {
-    use image::AnimationDecoder;
-    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).context("invalid GIF")?;
-    collect_image_frames(decoder.into_frames(), "GIF")
-}
-
-fn decode_webp_animation(bytes: &[u8]) -> Result<Vec<AssetFrame>> {
-    if let Ok(frames) = anima_ai::decode_webp_bytes(bytes) {
-        if !frames.is_empty() {
-            let mut frames: Vec<AssetFrame> = frames
-                .into_iter()
-                .take(MAX_ANIMATION_FRAMES)
-                .map(|f| AssetFrame {
-                    w: f.w,
-                    h: f.h,
-                    rgba: f.rgba,
-                    delay_ms: normalize_frame_delay_ms(f.delay_ms),
-                })
-                .collect();
-            frames.truncate(MAX_ANIMATION_FRAMES);
-            validate_asset_frames(&frames, "WebP")?;
-            return Ok(frames);
+fn foxbat_cache_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("foxbat").join("cache"));
         }
     }
-    use image::AnimationDecoder;
-    let decoder =
-        image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).context("invalid WebP")?;
-    collect_image_frames(decoder.into_frames(), "WebP")
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("foxbat").join("cache"))
 }
 
-fn decode_apng(bytes: &[u8]) -> Result<Vec<AssetFrame>> {
-    use image::AnimationDecoder;
-    let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes)).context("invalid PNG")?;
-    collect_image_frames(
-        decoder.apng().context("invalid APNG")?.into_frames(),
-        "APNG",
-    )
+fn fcache_key_for_path(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+
+    // Dual 64-bit FNV-1a hash (128-bit key) over canonical path, size, mtime, and downscale cap.
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    let feed = |bytes: &[u8], a: &mut u64, b: &mut u64| {
+        for &byte in bytes {
+            *a ^= byte as u64;
+            *a = a.wrapping_mul(0x100000001b3);
+            *b = b.wrapping_mul(0x100000001b3);
+            *b ^= byte as u64;
+        }
+    };
+    feed(FCACHE_MAGIC, &mut h1, &mut h2);
+    feed(canon.to_string_lossy().as_bytes(), &mut h1, &mut h2);
+    feed(&meta.len().to_le_bytes(), &mut h1, &mut h2);
+    feed(&mtime_ns.to_le_bytes(), &mut h1, &mut h2);
+    feed(&FOXBAT_MAX_FRAME_SIDE.to_le_bytes(), &mut h1, &mut h2);
+    Some(format!("{h1:016x}{h2:016x}"))
+}
+
+fn fcache_path_for_source(path: &Path) -> Option<PathBuf> {
+    let dir = foxbat_cache_dir()?;
+    let key = fcache_key_for_path(path)?;
+    Some(dir.join(format!("{key}.fcache")))
+}
+
+fn fcache_load_from_file(cache_path: &Path) -> Option<Vec<AssetFrame>> {
+    let file = File::open(cache_path).ok()?;
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic).ok()?;
+    if &magic != FCACHE_MAGIC {
+        return None;
+    }
+    let mut buf4 = [0u8; 4];
+    r.read_exact(&mut buf4).ok()?;
+    let count = u32::from_le_bytes(buf4) as usize;
+    if count == 0 || count > MAX_ANIMATION_FRAMES {
+        return None;
+    }
+    let mut frames = Vec::with_capacity(count);
+    for _ in 0..count {
+        r.read_exact(&mut buf4).ok()?;
+        let w = u32::from_le_bytes(buf4);
+        r.read_exact(&mut buf4).ok()?;
+        let h = u32::from_le_bytes(buf4);
+        r.read_exact(&mut buf4).ok()?;
+        let delay_ms = u32::from_le_bytes(buf4);
+        r.read_exact(&mut buf4).ok()?;
+        let clen = u32::from_le_bytes(buf4) as usize;
+        if w == 0
+            || h == 0
+            || w > MAX_IMAGE_SIDE
+            || h > MAX_IMAGE_SIDE
+            || clen == 0
+            || clen as u64 > MAX_ENTRY_BYTES
+        {
+            return None;
+        }
+        let mut lz4_compressed = vec![0u8; clen];
+        r.read_exact(&mut lz4_compressed).ok()?;
+        frames.push(AssetFrame {
+            w,
+            h,
+            lz4_compressed,
+            delay_ms: normalize_frame_delay_ms(delay_ms),
+        });
+    }
+    Some(frames)
+}
+
+fn fcache_save_to_file(cache_path: &Path, frames: &[AssetFrame]) -> Result<()> {
+    if frames.is_empty() || frames.len() > MAX_ANIMATION_FRAMES {
+        return Ok(());
+    }
+    if let Some(parent) = cache_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp_path = cache_path.with_extension(format!("fcache.tmp.{}", std::process::id()));
+    {
+        let file = File::create(&tmp_path)?;
+        let mut w = BufWriter::new(file);
+        w.write_all(FCACHE_MAGIC)?;
+        w.write_all(&(frames.len() as u32).to_le_bytes())?;
+        for f in frames {
+            w.write_all(&f.w.to_le_bytes())?;
+            w.write_all(&f.h.to_le_bytes())?;
+            w.write_all(&f.delay_ms.to_le_bytes())?;
+            let clen: u32 = f
+                .lz4_compressed
+                .len()
+                .try_into()
+                .context("compressed frame exceeds u32")?;
+            w.write_all(&clen.to_le_bytes())?;
+            w.write_all(&f.lz4_compressed)?;
+        }
+        w.flush()?;
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, cache_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn load_standalone_animation_pack(path: PathBuf) -> Result<RawPack> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let cache_path = fcache_path_for_source(&path);
+    if let Some(cp) = cache_path.as_deref() {
+        if let Some(cached_frames) = fcache_load_from_file(cp) {
+            let prefix = if ext.is_empty() { "anim" } else { &ext };
+            return Ok(build_standalone_raw_pack(path, cached_frames, prefix));
+        }
+    }
+
+    if ext == "png" {
+        let frames = anima_ai::decode_apng_frames_from_path(&path)
+            .with_context(|| format!("failed to decode APNG overlay {}", path.display()))?;
+        if frames.is_empty() {
+            bail!(
+                "{} is a static PNG (missing APNG acTL animation chunk); use Asset Prep or Sprite Sheet import",
+                path.display()
+            );
+        }
+        let frames = convert_ai_frames(frames, &path.to_string_lossy())?;
+        if let Some(cp) = cache_path.as_deref() {
+            if let Err(err) = fcache_save_to_file(cp, &frames) {
+                log::warn!("failed to write fcache {}: {err}", cp.display());
+            }
+        }
+        return Ok(build_standalone_raw_pack(path, frames, "apng"));
+    }
+
+    let raw_frames = anima_ai::decode_animation_asset_from_path(&path)
+        .with_context(|| format!("failed to decode animation {}", path.display()))?;
+    if raw_frames.is_empty() {
+        bail!("{} produced zero animation frames", path.display());
+    }
+    let frames = convert_ai_frames(raw_frames, &path.to_string_lossy())?;
+    if let Some(cp) = cache_path.as_deref() {
+        if let Err(err) = fcache_save_to_file(cp, &frames) {
+            log::warn!("failed to write fcache {}: {err}", cp.display());
+        }
+    }
+    let prefix = if ext.is_empty() { "anim" } else { &ext };
+    Ok(build_standalone_raw_pack(path, frames, prefix))
+}
+
+/// Load a static image (`.png`, `.jpg`, `.webp`, …) as a sliced sprite-sheet pack.
+pub fn load_sprite_sheet_pack(
+    path: impl AsRef<Path>,
+    cols: u32,
+    rows: u32,
+    max_frames: Option<usize>,
+    frame_delay_ms: u32,
+) -> Result<RawPack> {
+    let path = path.as_ref().to_path_buf();
+    let bytes = read_file_limited(&path)?;
+    let source = path.to_string_lossy().into_owned();
+    let rgba = decode_static_image(&bytes, &source)?.to_rgba8();
+    let delay = std::time::Duration::from_millis(normalize_frame_delay_ms(frame_delay_ms) as u64);
+    let raw_frames = anima_ai::slice_sprite_sheet(rgba, cols, rows, max_frames, delay);
+    if raw_frames.is_empty() {
+        bail!(
+            "sprite sheet {} ({cols}x{rows}) produced zero frames",
+            path.display()
+        );
+    }
+    let frames = convert_ai_frames(raw_frames, &source)?;
+    Ok(build_standalone_raw_pack(path, frames, "spritesheet"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1817,12 +2064,13 @@ fn slice_sprite_sheet(img: &image::RgbaImage, cfg: &SpriteSheet) -> Result<Vec<A
             let end = start + fw as usize * 4;
             rgba.extend_from_slice(&img.as_raw()[start..end]);
         }
-        frames.push(AssetFrame {
-            w: fw,
-            h: fh,
+        frames.push(AssetFrame::from_rgba_downscaled(
+            fw,
+            fh,
             rgba,
-            delay_ms: delay,
-        });
+            delay,
+            FOXBAT_MAX_FRAME_SIDE,
+        ));
     }
 
     if frames.is_empty() {
@@ -2085,12 +2333,13 @@ fn decode_video(source: &str, bytes: &[u8], warnings: &mut Vec<String>) -> Resul
 
     let mut frames = Vec::new();
     for chunk in out.stdout.chunks_exact(frame_bytes) {
-        frames.push(AssetFrame {
-            w: width,
-            h: height,
-            rgba: chunk.to_vec(),
-            delay_ms: delay,
-        });
+        frames.push(AssetFrame::from_rgba_downscaled(
+            width,
+            height,
+            chunk.to_vec(),
+            delay,
+            FOXBAT_MAX_FRAME_SIDE,
+        ));
     }
     if frames.is_empty() {
         bail!("ffmpeg produced no frames: {}", stderr_snippet(&out.stderr));
@@ -2233,10 +2482,10 @@ mod tests {
         let frames = slice_sprite_sheet(&img, &cfg).unwrap();
         assert_eq!(frames.len(), 4);
         assert_eq!((frames[0].w, frames[0].h), (2, 2));
-        assert_eq!(&frames[0].rgba[0..4], &[255, 0, 0, 255]);
-        assert_eq!(&frames[1].rgba[0..4], &[0, 255, 0, 255]);
-        assert_eq!(&frames[2].rgba[0..4], &[0, 0, 255, 255]);
-        assert_eq!(&frames[3].rgba[0..4], &[255, 255, 0, 255]);
+        assert_eq!(&frames[0].decompress_rgba().unwrap()[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&frames[1].decompress_rgba().unwrap()[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&frames[2].decompress_rgba().unwrap()[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&frames[3].decompress_rgba().unwrap()[0..4], &[255, 255, 0, 255]);
     }
 
     #[test]
@@ -2252,8 +2501,8 @@ mod tests {
         };
         let frames = slice_sprite_sheet(&img, &cfg).unwrap();
         assert_eq!(frames.len(), 2);
-        assert_eq!(&frames[0].rgba[0..4], &[0, 255, 0, 255]);
-        assert_eq!(&frames[1].rgba[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&frames[0].decompress_rgba().unwrap()[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&frames[1].decompress_rgba().unwrap()[0..4], &[0, 0, 255, 255]);
         assert_eq!(frames[0].delay_ms, 42);
     }
 
@@ -2352,6 +2601,94 @@ mod tests {
         zip.finish().unwrap();
     }
 
+    fn apng_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_animated(2, 0).unwrap();
+        encoder.set_frame_delay(1, 10).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[255, 0, 0, 255].repeat(4)).unwrap();
+        writer.set_frame_delay(1, 20).unwrap();
+        writer.write_image_data(&[0, 0, 255, 255].repeat(4)).unwrap();
+        writer.finish().unwrap();
+        out
+    }
+
+    #[test]
+    fn loads_apng_named_as_png_in_pack() {
+        let dir = tmp_dir("apng-pack");
+        let zip_path = dir.join("apng.mdaa");
+        write_zip(
+            &zip_path,
+            &[
+                ("pack.json", tiny_pack("assets/animated.png")),
+                ("assets/animated.png", apng_bytes()),
+            ],
+        );
+
+        let raw = load_pack(&zip_path, None).unwrap();
+        let asset = raw.assets[0].as_ref().expect("APNG asset should decode");
+        assert_eq!(asset.frames.len(), 2);
+        assert_eq!(asset.frames[0].delay_ms, 100);
+        assert_eq!(asset.frames[1].delay_ms, 50);
+        assert_eq!(&asset.frames[0].decompress_rgba().unwrap()[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&asset.frames[1].decompress_rgba().unwrap()[0..4], &[0, 0, 255, 255]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_standalone_apng_and_animated_png_directly_as_pack() {
+        let dir = tmp_dir("standalone-apng");
+        let apng_path = dir.join("workshop_pet.apng");
+        let anim_png_path = dir.join("workshop_pet.png");
+        let static_png_path = dir.join("static.png");
+
+        let mut anim_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut anim_bytes, 3, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_animated(2, 0).unwrap();
+            encoder.set_frame_delay(1, 10).unwrap();
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[10, 20, 30, 128].repeat(6))
+                .unwrap();
+            writer.set_frame_delay(1, 20).unwrap();
+            writer
+                .write_image_data(&[40, 50, 60, 255].repeat(6))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        std::fs::write(&apng_path, &anim_bytes).unwrap();
+        std::fs::write(&anim_png_path, &anim_bytes).unwrap();
+        std::fs::write(&static_png_path, png_bytes()).unwrap();
+
+        for p in [&apng_path, &anim_png_path] {
+            let raw = load_pack(p, None).expect("standalone APNG should load as pack");
+            assert_eq!(raw.pack.name, "workshop_pet");
+            assert_eq!(raw.pack.animations.len(), 1);
+            assert!(raw.pack.animations[0].start_visible);
+            assert!(raw.pack.animations[0].interactive);
+            assert!(raw.pack.animations[0].draggable);
+            let asset = raw.assets[0].as_ref().expect("decoded APNG asset");
+            assert_eq!(asset.frames.len(), 2);
+            assert_eq!((asset.frames[0].w, asset.frames[0].h), (3, 2));
+            assert_eq!(asset.frames[0].delay_ms, 100);
+            assert_eq!(asset.frames[1].delay_ms, 50);
+            assert_eq!(&asset.frames[0].decompress_rgba().unwrap()[0..4], &[10, 20, 30, 128]);
+            assert_eq!(&asset.frames[1].decompress_rgba().unwrap()[0..4], &[40, 50, 60, 255]);
+        }
+
+        assert!(
+            load_pack(&static_png_path, None).is_err(),
+            "static PNG without acTL should not load directly as an APNG pack"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn loads_unpacked_directory_pack() {
         let dir = tmp_dir("dir-pack");
@@ -2369,6 +2706,7 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 
     #[test]
     fn loads_zip_with_wrapper_directory() {
@@ -2390,6 +2728,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 
     #[test]
     fn extra_assets_archive_resolves_nested_asset() {
@@ -2413,6 +2752,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
     #[test]
     fn extra_assets_directory_resolves_nested_asset() {
         let dir = tmp_dir("extra-dir");
@@ -2431,6 +2771,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 
     #[test]
     fn single_file_can_be_an_assets_source() {
@@ -2451,6 +2792,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 
     #[test]
     fn safe_path_resolution_rejects_escapes() {
@@ -2493,6 +2835,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
     #[test]
     fn zip_slip_entries_are_ignored() {
         let dir = tmp_dir("zip-slip");
@@ -2524,6 +2867,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
     #[test]
     fn absolute_asset_paths_are_not_read_from_disk() {
         let dir = tmp_dir("absolute-asset");
@@ -2539,6 +2883,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 
     #[test]
     fn legacy_config_files_are_not_executed() {
@@ -2570,6 +2915,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
 
     #[test]
     fn huge_sprite_count_is_capped() {

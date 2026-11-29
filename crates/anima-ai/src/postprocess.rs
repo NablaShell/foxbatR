@@ -95,6 +95,13 @@ pub struct ProcessedFrame {
     pub delay_ms: u32,
 }
 
+impl ProcessedFrame {
+    /// Display duration of this frame as a [`std::time::Duration`].
+    pub fn delay(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.delay_ms as u64)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CropRect {
     pub x: u32,

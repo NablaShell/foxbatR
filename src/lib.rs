@@ -14,6 +14,7 @@ pub mod app;
 pub mod audio;
 pub use app::AnimaApp;
 pub mod capture;
+pub mod i18n;
 pub mod matcher;
 pub mod mdaa;
 pub mod mintera;
@@ -22,6 +23,7 @@ pub mod platform;
 pub mod runtime;
 pub mod scene;
 pub mod settings;
+pub mod workshop;
 
 use std::fmt::Write as _;
 use std::path::Path;

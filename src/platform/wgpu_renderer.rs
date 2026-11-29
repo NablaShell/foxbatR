@@ -454,21 +454,26 @@ impl WgpuOverlayRenderer {
     pub fn upload_assets(&mut self, assets: &[Option<OverlayAssetFrames>]) {
         self.assets.clear();
         self.assets.reserve(assets.len());
+        let mut scratch = Vec::new();
         for asset in assets {
             let mut frames_gpu = Vec::new();
             if let Some(asset) = asset {
                 frames_gpu.reserve(asset.frames.len());
                 for frame in &asset.frames {
+                    let expected = (frame.w as usize)
+                        .saturating_mul(frame.h as usize)
+                        .saturating_mul(4);
                     if frame.w > 0
                         && frame.h > 0
-                        && frame.rgba.len() >= (frame.w * frame.h * 4) as usize
+                        && frame.decompress_into(&mut scratch)
+                        && scratch.len() >= expected
                     {
                         frames_gpu.push(self.core.upload(
                             &self.device,
                             &self.queue,
                             frame.w,
                             frame.h,
-                            &frame.rgba[..(frame.w * frame.h * 4) as usize],
+                            &scratch[..expected],
                         ));
                     }
                 }

@@ -19,6 +19,7 @@ use anima_ai::{
 use eframe::egui;
 use egui::{Color32, ColorImage, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2};
 
+use crate::i18n::{tr, Lang, TextKey};
 use crate::mdaa::ChromaKeyCfg;
 use crate::platform::wgpu_renderer::ChromaSpriteCallback;
 use crate::platform::{ChromaKeyParams, OverlayAssetFrames};
@@ -42,12 +43,12 @@ pub enum PreviewBackground {
 }
 
 impl PreviewBackground {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            Self::Checkerboard => "Шахматка",
-            Self::Black => "Чёрный",
-            Self::White => "Белый",
-            Self::Green => "Зелёный",
+            Self::Checkerboard => lang.pick("Checkerboard", "Шахматка"),
+            Self::Black => lang.pick("Black", "Чёрный"),
+            Self::White => lang.pick("White", "Белый"),
+            Self::Green => lang.pick("Green", "Зелёный"),
         }
     }
 }
@@ -60,11 +61,11 @@ pub enum MattingPreset {
 }
 
 impl MattingPreset {
-    pub fn label(self) -> &'static str {
+    pub fn label(self, lang: Lang) -> &'static str {
         match self {
-            Self::AnimeCrisp => "Аниме / Чёткий контур",
-            Self::SoftHair => "Мягкие края / Волосы",
-            Self::AggressiveClean => "Агрессивная очистка фона",
+            Self::AnimeCrisp => lang.pick("Anime / Crisp Edge", "Аниме / Чёткий контур"),
+            Self::SoftHair => lang.pick("Soft Edge / Hair", "Мягкие края / Волосы"),
+            Self::AggressiveClean => lang.pick("Aggressive Clean", "Агрессивная очистка фона"),
         }
     }
 
@@ -564,6 +565,12 @@ impl AssetPrepState {
         self.set_preview_display(ctx, w, h, masked);
     }
 
+    pub fn set_input_file(&mut self, path: PathBuf) {
+        self.input_path = path.to_string_lossy().into_owned();
+        self.preview_frame_idx = 0;
+        self.start_preview_decode(path, 0, true);
+    }
+
     fn start_preview_decode(&mut self, path: PathBuf, frame_idx: usize, reset_view: bool) {
         if reset_view {
             self.reset_preview_view();
@@ -785,6 +792,7 @@ impl AssetPrepState {
     pub fn ui(
         &mut self,
         ui: &mut egui::Ui,
+        lang: Lang,
         target_format: wgpu::TextureFormat,
         current_pack_path: Option<&Path>,
         mut runtime: Option<&mut PackRuntime>,
@@ -809,12 +817,14 @@ impl AssetPrepState {
                 ui.columns(2, |cols| {
                     self.left_controls_ui(
                         &mut cols[0],
+                        lang,
                         current_pack_path,
                         runtime.as_deref_mut(),
                         &mut reload_pack,
                     );
                     self.right_preview_and_chroma_ui(
                         &mut cols[1],
+                        lang,
                         target_format,
                         current_pack_path,
                         runtime,
@@ -830,6 +840,7 @@ impl AssetPrepState {
     fn left_controls_ui(
         &mut self,
         ui: &mut egui::Ui,
+        lang: Lang,
         current_pack_path: Option<&Path>,
         runtime: Option<&mut PackRuntime>,
         reload_pack: &mut Option<PathBuf>,
@@ -840,26 +851,24 @@ impl AssetPrepState {
         }
 
         ui.group(|ui| {
-            ui.label(RichText::new("1. Медиафайл и ИИ-движок (Pure Rust GPU)").strong());
+            ui.label(RichText::new(tr(lang, TextKey::AiSection1Title)).strong());
             ui.horizontal(|ui| {
-                ui.label("Файл:");
+                ui.label(tr(lang, TextKey::AiFileLabel));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.input_path)
                         .desired_width(220.0)
                         .hint_text("PNG / GIF / APNG / WebP / MP4 / WebM"),
                 );
-                if ui.button("Выбрать...").clicked() {
+                if ui.button(tr(lang, TextKey::ChooseBtn)).clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter(
                             "Media",
-                            &["png", "jpg", "jpeg", "gif", "apng", "webp", "mp4", "webm", "mov"],
+                            &["png", "jpg", "jpeg", "gif", "apng", "webp", "mof", "mp4", "webm", "mov"],
                         )
                         .add_filter("All files", &["*"])
                         .pick_file()
                     {
-                        self.input_path = p.to_string_lossy().into_owned();
-                        self.preview_frame_idx = 0;
-                        self.start_preview_decode(p, 0, true);
+                        self.set_input_file(p);
                     }
                 }
             });
@@ -871,11 +880,9 @@ impl AssetPrepState {
                         let resp = ui
                             .add(
                                 egui::Slider::new(&mut self.preview_frame_idx, 0..=max_idx)
-                                    .text("Кадр предпросмотра"),
+                                    .text(tr(lang, TextKey::PreviewFrameSlider)),
                             )
-                            .on_hover_text(
-                                "Выбор одного кадра для быстрого live-превью постобработки без прогона всего видео",
-                            );
+                            .on_hover_text(tr(lang, TextKey::PreviewFrameHover));
                         let trigger = resp.drag_stopped()
                             || (resp.changed() && !resp.dragged());
                         if trigger {
@@ -889,7 +896,7 @@ impl AssetPrepState {
             }
 
             ui.horizontal(|ui| {
-                ui.label("Движок:");
+                ui.label(tr(lang, TextKey::AiEngineLabel));
                 let prev_engine = self.engine;
                 egui::ComboBox::from_id_salt("ai_segmentation_engine")
                     .selected_text(self.engine.label())
@@ -905,9 +912,10 @@ impl AssetPrepState {
                                 })
                                 .inner;
                             if !compiled {
-                                resp.on_disabled_hover_text(
-                                    "Фича birefnet-cuda отключена при сборке; используйте ISNet-Anime (WGPU)",
-                                );
+                                resp.on_disabled_hover_text(tr(
+                                    lang,
+                                    TextKey::AiCudaFeatureDisabled,
+                                ));
                             } else if resp.clicked() {
                                 self.engine = eng;
                             }
@@ -925,11 +933,9 @@ impl AssetPrepState {
                 SegmentationEngine::BiRefNetCuda => {
                     if !self.birefnet_cuda_available {
                         ui.label(
-                            RichText::new(
-                                "NVIDIA CUDA GPU не обнаружена — переключитесь на ISNet-Anime (WGPU — Universal)",
-                            )
-                            .small()
-                            .color(AMBER),
+                            RichText::new(tr(lang, TextKey::AiCudaNotDetected))
+                                .small()
+                                .color(AMBER),
                         );
                     }
                     ui.horizontal(|ui| {
@@ -937,9 +943,9 @@ impl AssetPrepState {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.birefnet_path)
                                 .desired_width(175.0)
-                                .hint_text("weights_fp16.bin / папка с graph_plan.json"),
+                                .hint_text(tr(lang, TextKey::AiBirefnetHint)),
                         );
-                        if ui.button("Выбрать...").clicked() {
+                        if ui.button(tr(lang, TextKey::ChooseBtn)).clicked() {
                             if let Some(p) = rfd::FileDialog::new()
                                 .add_filter("BiRefNet FP16 weights / plan", &["bin", "json"])
                                 .add_filter("All files", &["*"])
@@ -955,7 +961,7 @@ impl AssetPrepState {
                         }
                         if ui
                             .button("Auto")
-                            .on_hover_text("Найти graph_plan.json + weights_fp16.bin автоматически")
+                            .on_hover_text(tr(lang, TextKey::AiBirefnetAutoHover))
                             .clicked()
                         {
                             match detect_birefnet_artifacts(None) {
@@ -968,7 +974,13 @@ impl AssetPrepState {
                                         .into_owned();
                                     self.status = Some((
                                         false,
-                                        format!("Найдены артефакты BiRefNet: {s}"),
+                                        format!(
+                                            "{}: {s}",
+                                            lang.pick(
+                                                "Found BiRefNet artifacts",
+                                                "Найдены артефакты BiRefNet"
+                                            )
+                                        ),
                                     ));
                                     self.birefnet_path = s;
                                     if self.preview_cache.is_some() {
@@ -978,30 +990,31 @@ impl AssetPrepState {
                                 None => {
                                     self.status = Some((
                                         true,
-                                        "Файлы graph_plan.json и weights_fp16.bin не найдены"
-                                            .to_string(),
+                                        lang.pick(
+                                            "graph_plan.json and weights_fp16.bin not found",
+                                            "Файлы graph_plan.json и weights_fp16.bin не найдены",
+                                        )
+                                        .to_string(),
                                     ));
                                 }
                             }
                         }
                     });
                     ui.label(
-                        RichText::new(
-                            "BiRefNet-ToonOut FP16 1024×1024 (Static Arena ~1.95 GB VRAM, Lazy Load, автовыгрузка 60с)",
-                        )
-                        .small()
-                        .color(DIM),
+                        RichText::new(tr(lang, TextKey::AiBirefnetDesc))
+                            .small()
+                            .color(DIM),
                     );
                 }
                 SegmentationEngine::IsNetAnimeWgpu => {
                     ui.horizontal(|ui| {
-                        ui.label("Веса (.bpk):");
+                        ui.label(tr(lang, TextKey::AiWeightsLabel));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.model_path)
                                 .desired_width(180.0)
                                 .hint_text("isnet-anime_1024.bpk"),
                         );
-                        if ui.button("Выбрать...").clicked() {
+                        if ui.button(tr(lang, TextKey::ChooseBtn)).clicked() {
                             if let Some(p) = rfd::FileDialog::new()
                                 .add_filter("Burnpack weights", &["bpk"])
                                 .add_filter("All files", &["*"])
@@ -1015,13 +1028,19 @@ impl AssetPrepState {
                         }
                         if ui
                             .button("Auto")
-                            .on_hover_text("Найти isnet-anime_1024.bpk автоматически")
+                            .on_hover_text(tr(lang, TextKey::AiBurnAutoHover))
                             .clicked()
                         {
                             match anima_ai::detect_model_weights(None) {
                                 Some(p) => {
                                     let s = p.to_string_lossy().into_owned();
-                                    self.status = Some((false, format!("Найдены веса Burn: {s}")));
+                                    self.status = Some((
+                                        false,
+                                        format!(
+                                            "{}: {s}",
+                                            lang.pick("Found Burn weights", "Найдены веса Burn")
+                                        ),
+                                    ));
                                     self.model_path = s;
                                     if self.preview_cache.is_some() {
                                         self.start_single_frame_infer();
@@ -1030,8 +1049,11 @@ impl AssetPrepState {
                                 None => {
                                     self.status = Some((
                                         true,
-                                        "Файл isnet-anime_1024.bpk не найден рядом с программой"
-                                            .to_string(),
+                                        lang.pick(
+                                            "isnet-anime_1024.bpk not found next to executable",
+                                            "Файл isnet-anime_1024.bpk не найден рядом с программой",
+                                        )
+                                        .to_string(),
                                     ));
                                 }
                             }
@@ -1039,28 +1061,26 @@ impl AssetPrepState {
                     });
 
                     ui.label(
-                        RichText::new(
-                            "Модель ISNet-Anime встроена в Rust-код через Burn FP16 (универсальный WGPU фоллбэк)",
-                        )
-                        .small()
-                        .color(DIM),
+                        RichText::new(tr(lang, TextKey::AiBurnDesc))
+                            .small()
+                            .color(DIM),
                     );
 
                     ui.horizontal(|ui| {
-                        ui.label("Сетка:");
+                        ui.label(tr(lang, TextKey::AiGridLabel));
                         let mut changed_res = false;
                         changed_res |= ui
                             .radio_value(
                                 &mut self.inference_resolution,
                                 InferenceResolution::Fast512,
-                                "512×512 (Быстро — видео/GIF)",
+                                tr(lang, TextKey::AiGridFast512),
                             )
                             .changed();
                         changed_res |= ui
                             .radio_value(
                                 &mut self.inference_resolution,
                                 InferenceResolution::Detailed1024,
-                                "1024×1024 (Детально — статика)",
+                                tr(lang, TextKey::AiGridDetailed1024),
                             )
                             .changed();
                         if changed_res && self.preview_cache.is_some() {
@@ -1069,13 +1089,14 @@ impl AssetPrepState {
                     });
 
                     ui.horizontal(|ui| {
-                        ui.label("Батч (видео/GIF):");
-                        ui.add(egui::Slider::new(&mut self.batch_size, 1..=8).suffix(" к."));
+                        ui.label(tr(lang, TextKey::AiBatchLabel));
+                        ui.add(
+                            egui::Slider::new(&mut self.batch_size, 1..=8)
+                                .suffix(lang.pick(" f.", " к.")),
+                        );
                     })
                     .response
-                    .on_hover_text(
-                        "Сколько кадров прогонять за один forward() на GPU (4–8 загружают GTX 1660 SUPER)",
-                    );
+                    .on_hover_text(tr(lang, TextKey::AiBatchHover));
                 }
             }
 
@@ -1084,7 +1105,11 @@ impl AssetPrepState {
                 .lock()
                 .map(|m| {
                     let diag = if m.ep_diagnostics().is_empty() {
-                        "Burn сессия ещё не инициализирована".to_string()
+                        lang.pick(
+                            "Burn session not initialized yet",
+                            "Burn сессия ещё не инициализирована",
+                        )
+                        .to_string()
                     } else {
                         m.ep_diagnostics().join("\n")
                     };
@@ -1109,8 +1134,11 @@ impl AssetPrepState {
             let birefnet_diag = {
                 let d = self.birefnet_mgr.diagnostics();
                 if d.is_empty() {
-                    "BiRefNet CUDA AOT ещё не загружен (Lazy Load при первом превью/рендере)"
-                        .to_string()
+                    lang.pick(
+                        "BiRefNet CUDA AOT not loaded yet (Lazy Load on first preview/render)",
+                        "BiRefNet CUDA AOT ещё не загружен (Lazy Load при первом превью/рендере)",
+                    )
+                    .to_string()
                 } else {
                     d.join("\n")
                 }
@@ -1120,18 +1148,27 @@ impl AssetPrepState {
             let (vram_text, vram_color, runtime_text, diag_tooltip) = if birefnet_loaded {
                 let gib = birefnet_vram_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 let idle_suffix = match (busy, birefnet_idle_rem) {
-                    (false, Some(sec)) => format!(" (автовыгрузка через {sec}с)"),
+                    (false, Some(sec)) => match lang {
+                        Lang::En => format!(" (auto-unload in {sec}s)"),
+                        Lang::Ru => format!(" (автовыгрузка через {sec}с)"),
+                    },
                     _ => String::new(),
                 };
                 (
-                    format!("VRAM: Active ~{gib:.2} GB{idle_suffix}"),
+                    match lang {
+                        Lang::En => format!("VRAM: Active ~{gib:.2} GB{idle_suffix}"),
+                        Lang::Ru => format!("VRAM: Активно ~{gib:.2} ГБ{idle_suffix}"),
+                    },
                     GREEN,
                     birefnet_summary,
                     birefnet_diag,
                 )
             } else if burn_loaded {
                 (
-                    format!("VRAM: Active ({})", active_backend.label()),
+                    match lang {
+                        Lang::En => format!("VRAM: Active ({})", active_backend.label()),
+                        Lang::Ru => format!("VRAM: Активно ({})", active_backend.label()),
+                    },
                     if active_backend == ExecutionBackend::Cpu {
                         AMBER
                     } else {
@@ -1149,15 +1186,20 @@ impl AssetPrepState {
                     SegmentationEngine::BiRefNetCuda => birefnet_diag,
                     SegmentationEngine::IsNetAnimeWgpu => burn_diag,
                 };
-                ("VRAM: Free 0 MB".to_string(), DIM, runtime_line, tooltip)
+                (
+                    tr(lang, TextKey::AiVramFree).to_string(),
+                    DIM,
+                    runtime_line,
+                    tooltip,
+                )
             };
 
             ui.horizontal(|ui| {
                 ui.label(RichText::new(vram_text).strong().color(vram_color))
                     .on_hover_text(&diag_tooltip);
                 if ui
-                    .add_enabled(any_loaded && !busy, egui::Button::new("Unload VRAM"))
-                    .on_hover_text("Принудительно освободить видеопамять прямо сейчас")
+                    .add_enabled(any_loaded && !busy, egui::Button::new(tr(lang, TextKey::AiUnloadVram)))
+                    .on_hover_text(tr(lang, TextKey::AiUnloadVramHover))
                     .clicked()
                 {
                     self.unload_vram();
@@ -1173,16 +1215,16 @@ impl AssetPrepState {
 
         ui.add_space(6.0);
         ui.group(|ui| {
-            ui.label(RichText::new("2. Постобработка краёв (Live без нейросети)").strong());
+            ui.label(RichText::new(tr(lang, TextKey::AiSection2Title)).strong());
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Пресеты:").small().color(DIM));
+                ui.label(RichText::new(tr(lang, TextKey::AiPresetsLabel)).small().color(DIM));
                 for preset in [
                     MattingPreset::AnimeCrisp,
                     MattingPreset::SoftHair,
                     MattingPreset::AggressiveClean,
                 ] {
-                    if ui.small_button(preset.label()).clicked() {
+                    if ui.small_button(preset.label(lang)).clicked() {
                         self.matting_params = preset.params();
                         self.reapply_preview_postprocess(ui.ctx());
                     }
@@ -1195,22 +1237,18 @@ impl AssetPrepState {
                 .add(
                     egui::Slider::new(&mut self.matting_params.threshold, 0.10..=0.90)
                         .step_by(0.01)
-                        .text("Порог вырезания (Threshold)"),
+                        .text(tr(lang, TextKey::AiThresholdSlider)),
                 )
-                .on_hover_text(
-                    "Центр порога отделения персонажа от фона. Ниже — оставляет больше деталей, выше — режет жёстче.",
-                )
+                .on_hover_text(tr(lang, TextKey::AiThresholdHover))
                 .changed();
 
             params_changed |= ui
                 .add(
                     egui::Slider::new(&mut self.matting_params.feather, 0.00..=0.50)
                         .step_by(0.01)
-                        .text("Мягкость края (Feather)"),
+                        .text(tr(lang, TextKey::AiFeatherSlider)),
                 )
-                .on_hover_text(
-                    "Ширина плавного перехода: low = threshold − feather/2, high = threshold + feather/2.",
-                )
+                .on_hover_text(tr(lang, TextKey::AiFeatherHover))
                 .changed();
 
             let (low, high) = self.matting_params.smoothstep_bounds();
@@ -1224,31 +1262,25 @@ impl AssetPrepState {
                 .add(
                     egui::Slider::new(&mut self.matting_params.edge_shrink_px, 0.0..=5.0)
                         .step_by(0.1)
-                        .text("Сжатие края (Убрать ореол), px"),
+                        .text(tr(lang, TextKey::AiEdgeShrinkSlider)),
                 )
-                .on_hover_text(
-                    "Дробное сжатие контура через Gaussian blur и сдвиг порога до smoothstep: убирает контур фона без «съедания» волос.",
-                )
+                .on_hover_text(tr(lang, TextKey::AiEdgeShrinkHover))
                 .changed();
 
             params_changed |= ui
                 .checkbox(
                     &mut self.matting_params.decontaminate,
-                    "Очистка цвета краёв (Color Decontamination)",
+                    tr(lang, TextKey::AiDecontaminateCheck),
                 )
-                .on_hover_text(
-                    "На полупрозрачном крае (0.05 < alpha < 0.95) заменяет цвет старого фона цветом соседнего плотного участка персонажа.",
-                )
+                .on_hover_text(tr(lang, TextKey::AiDecontaminateHover))
                 .changed();
 
             ui.add(
                 egui::Slider::new(&mut self.matting_params.temporal_ema, 0.0..=0.95)
                     .step_by(0.05)
-                    .text("Временное сглаживание (Temporal EMA)"),
+                    .text(tr(lang, TextKey::AiTemporalEmaSlider)),
             )
-            .on_hover_text(
-                "Экспоненциальное сглаживание маски между соседними кадрами анимации (0 = выкл., 0.35 = убирает мерцание краёв).",
-            );
+            .on_hover_text(tr(lang, TextKey::AiTemporalEmaHover));
 
             if params_changed {
                 self.reapply_preview_postprocess(ui.ctx());
@@ -1256,7 +1288,7 @@ impl AssetPrepState {
 
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label("Формат вывода:");
+                ui.label(tr(lang, TextKey::AiOutputFormatLabel));
                 let prev_fmt = self.output_format;
                 ui.radio_value(&mut self.output_format, OutputFormat::AnimatedWebP, "Animated WebP");
                 ui.radio_value(&mut self.output_format, OutputFormat::WebmVp9, "WebM VP9 (yuva420p)");
@@ -1264,41 +1296,44 @@ impl AssetPrepState {
                     self.entry_path = sync_entry_extension(&self.entry_path, self.output_format);
                 }
             });
-            ui.checkbox(&mut self.auto_crop, "Единый Auto-Crop прозрачных полей по всем кадрам");
+            ui.checkbox(&mut self.auto_crop, tr(lang, TextKey::AiAutoCropCheck));
             if self.output_format == OutputFormat::AnimatedWebP {
-                ui.add(egui::Slider::new(&mut self.webp_quality, 50.0..=100.0).text("Качество WebP"));
+                ui.add(
+                    egui::Slider::new(&mut self.webp_quality, 50.0..=100.0)
+                        .text(tr(lang, TextKey::AiWebpQualitySlider)),
+                );
             }
 
             ui.horizontal(|ui| {
                 let has_cache = self.preview_cache.is_some();
                 if ui
-                    .add_enabled(!busy && has_cache, egui::Button::new("Обновить маску (1 кадр)"))
-                    .on_hover_text("Прогнать только текущий кадр предпросмотра через выбранный ИИ-движок")
+                    .add_enabled(!busy && has_cache, egui::Button::new(tr(lang, TextKey::AiUpdateMaskBtn)))
+                    .on_hover_text(tr(lang, TextKey::AiUpdateMaskHover))
                     .clicked()
                 {
                     self.start_single_frame_infer();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Применить ко всей анимации"))
-                    .on_hover_text("Запустить полный потоковый рендер всех кадров с выбранными настройками")
+                    .add_enabled(!busy, egui::Button::new(tr(lang, TextKey::AiApplyAllBtn)))
+                    .on_hover_text(tr(lang, TextKey::AiApplyAllHover))
                     .clicked()
                 {
                     self.start_matting();
                 }
                 if ui
-                    .add_enabled(!busy, egui::Button::new("Auto-Crop Only"))
-                    .on_hover_text("Обрезать уже прозрачное видео/GIF/WebP без нейросети")
+                    .add_enabled(!busy, egui::Button::new(tr(lang, TextKey::AiAutoCropOnlyBtn)))
+                    .on_hover_text(tr(lang, TextKey::AiAutoCropOnlyHover))
                     .clicked()
                 {
                     let p = PathBuf::from(self.input_path.trim());
                     if p.is_file() {
                         self.start_auto_crop_only(p);
                     } else {
-                        self.status = Some((true, "Сначала выберите исходный медиафайл".to_string()));
+                        self.status = Some((true, tr(lang, TextKey::AiSelectSourceErr).to_string()));
                     }
                 }
                 if ui
-                    .add_enabled(self.job_rx.is_some(), egui::Button::new("Отмена"))
+                    .add_enabled(self.job_rx.is_some(), egui::Button::new(tr(lang, TextKey::Cancel)))
                     .clicked()
                 {
                     self.cancel_token.store(true, Ordering::Relaxed);
@@ -1328,15 +1363,15 @@ impl AssetPrepState {
 
         ui.add_space(6.0);
         ui.group(|ui| {
-            ui.label(RichText::new("3. Сохранение результата в .mdaa").strong());
+            ui.label(RichText::new(tr(lang, TextKey::AiSection3Title)).strong());
             ui.horizontal(|ui| {
-                ui.label("Пак (.mdaa):");
+                ui.label(tr(lang, TextKey::AiPackMdaaLabel));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.target_pack_path)
                         .desired_width(190.0)
-                        .hint_text("Путь к существующему или новому .mdaa / папке"),
+                        .hint_text(tr(lang, TextKey::AiPackMdaaHint)),
                 );
-                if ui.button("Открыть...").clicked() {
+                if ui.button(tr(lang, TextKey::AiOpenBtn)).clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("Anima pack (*.mdaa, *.zip)", &["mdaa", "zip"])
                         .pick_file()
@@ -1344,7 +1379,7 @@ impl AssetPrepState {
                         self.target_pack_path = p.to_string_lossy().into_owned();
                     }
                 }
-                if ui.button("Новый...").clicked() {
+                if ui.button(tr(lang, TextKey::AiNewBtn)).clicked() {
                     if let Some(p) = rfd::FileDialog::new()
                         .add_filter("Anima pack (*.mdaa)", &["mdaa"])
                         .set_file_name("ai_pack.mdaa")
@@ -1355,15 +1390,15 @@ impl AssetPrepState {
                 }
             });
             if let Some(cur) = current_pack_path {
-                if ui.small_button("Использовать открытый пак").clicked() {
+                if ui.small_button(tr(lang, TextKey::AiUseOpenPackBtn)).clicked() {
                     self.target_pack_path = cur.to_string_lossy().into_owned();
                 }
             }
 
             ui.horizontal(|ui| {
-                ui.label("Путь внутри:");
+                ui.label(tr(lang, TextKey::AiInternalPathLabel));
                 ui.add(egui::TextEdit::singleline(&mut self.entry_path).desired_width(170.0));
-                ui.label("Имя:");
+                ui.label(tr(lang, TextKey::AiNameLabel));
                 ui.add(egui::TextEdit::singleline(&mut self.track_name).desired_width(100.0));
             });
 
@@ -1379,23 +1414,32 @@ impl AssetPrepState {
                 .unwrap_or_default();
 
             ui.horizontal(|ui| {
-                ui.label("Трек:");
+                ui.label(tr(lang, TextKey::AiTrackLabel));
                 let selected_text = match self.replace_track {
-                    None => "Добавить новый трек".to_string(),
+                    None => tr(lang, TextKey::AiAddNewTrack).to_string(),
                     Some(idx) => track_labels
                         .get(idx)
                         .cloned()
-                        .unwrap_or_else(|| format!("Заменить трек #{idx}")),
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{} #{idx}",
+                                lang.pick("Replace track", "Заменить трек")
+                            )
+                        }),
                 };
                 egui::ComboBox::from_id_salt("ai_save_target_track")
                     .selected_text(selected_text)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.replace_track, None, "Добавить новый трек");
+                        ui.selectable_value(
+                            &mut self.replace_track,
+                            None,
+                            tr(lang, TextKey::AiAddNewTrack),
+                        );
                         for (i, label) in track_labels.iter().enumerate() {
                             ui.selectable_value(
                                 &mut self.replace_track,
                                 Some(i),
-                                format!("Заменить {label}"),
+                                format!("{} {label}", lang.pick("Replace", "Заменить")),
                             );
                         }
                     });
@@ -1408,22 +1452,32 @@ impl AssetPrepState {
             });
 
             let ready_label = match &self.encoded_result {
-                Some(asset) => format!(
-                    "Готово к сохранению: {} ({}×{}, {} кадров, {} КБ)",
-                    asset.format.extension(),
-                    asset.width,
-                    asset.height,
-                    asset.frame_count,
-                    asset.bytes.len() / 1024
-                ),
-                None => "Полная анимация ещё не собрана".to_string(),
+                Some(asset) => match lang {
+                    Lang::En => format!(
+                        "Ready to save: {} ({}×{}, {} frames, {} KB)",
+                        asset.format.extension(),
+                        asset.width,
+                        asset.height,
+                        asset.frame_count,
+                        asset.bytes.len() / 1024
+                    ),
+                    Lang::Ru => format!(
+                        "Готово к сохранению: {} ({}×{}, {} кадров, {} КБ)",
+                        asset.format.extension(),
+                        asset.width,
+                        asset.height,
+                        asset.frame_count,
+                        asset.bytes.len() / 1024
+                    ),
+                },
+                None => tr(lang, TextKey::AiNotEncodedYet).to_string(),
             };
             ui.label(RichText::new(ready_label).small().color(DIM));
 
             if ui
                 .add_enabled(
                     self.encoded_result.is_some() && !self.target_pack_path.trim().is_empty(),
-                    egui::Button::new("Сохранить в .mdaa и перезагрузить"),
+                    egui::Button::new(tr(lang, TextKey::AiSaveMdaaReloadBtn)),
                 )
                 .clicked()
             {
@@ -1443,12 +1497,23 @@ impl AssetPrepState {
                         Ok(saved) => {
                             self.status = Some((
                                 false,
-                                format!("Сохранено в {} ({})", saved.display(), spec.entry_path),
+                                format!(
+                                    "{} {} ({})",
+                                    lang.pick("Saved to", "Сохранено в"),
+                                    saved.display(),
+                                    spec.entry_path
+                                ),
                             ));
                             *reload_pack = Some(saved);
                         }
                         Err(err) => {
-                            self.status = Some((true, format!("Ошибка сохранения: {err:#}")));
+                            self.status = Some((
+                                true,
+                                format!(
+                                    "{}: {err:#}",
+                                    lang.pick("Save error", "Ошибка сохранения")
+                                ),
+                            ));
                         }
                     }
                 }
@@ -1463,6 +1528,7 @@ impl AssetPrepState {
     fn right_preview_and_chroma_ui(
         &mut self,
         ui: &mut egui::Ui,
+        lang: Lang,
         target_format: wgpu::TextureFormat,
         current_pack_path: Option<&Path>,
         runtime: Option<&mut PackRuntime>,
@@ -1470,12 +1536,12 @@ impl AssetPrepState {
         reload_pack: &mut Option<PathBuf>,
     ) {
         ui.group(|ui| {
-            ui.label(RichText::new("Real-Time GPU Chroma Key & Live Preview").strong());
+            ui.label(RichText::new(tr(lang, TextKey::AiChromaTitle)).strong());
 
             if let Some(rt) = runtime.as_ref() {
                 if !rt.tracks.is_empty() {
                     ui.horizontal(|ui| {
-                        ui.label("Трек пака:");
+                        ui.label(tr(lang, TextKey::AiPackTrackLabel));
                         let current_label = rt
                             .tracks
                             .get(self.selected_track)
@@ -1493,24 +1559,27 @@ impl AssetPrepState {
                                 }
                             });
 
-                        if ui.button("Загрузить кадр трека").clicked() {
+                        if ui.button(tr(lang, TextKey::AiLoadTrackFrameBtn)).clicked() {
                             if let Some(ov) = overlay_assets
                                 .and_then(|list| list.get(self.selected_track))
                                 .and_then(|opt| opt.as_ref())
                                 .and_then(|frames| frames.frame(0))
                             {
-                                self.reset_preview_view();
-                                let ctx = ui.ctx().clone();
-                                self.preview_cache = Some(PreviewCache {
-                                    frame_index: 0,
-                                    total_frames: None,
-                                    w: ov.w,
-                                    h: ov.h,
-                                    original_rgba: Arc::clone(&ov.rgba),
-                                    raw_mask: None,
-                                    masked_rgba: None,
-                                });
-                                self.set_preview_display(&ctx, ov.w, ov.h, Arc::clone(&ov.rgba));
+                                if let Some(rgba) = ov.decompress_rgba() {
+                                    let rgba: Arc<[u8]> = Arc::from(rgba);
+                                    self.reset_preview_view();
+                                    let ctx = ui.ctx().clone();
+                                    self.preview_cache = Some(PreviewCache {
+                                        frame_index: 0,
+                                        total_frames: None,
+                                        w: ov.w,
+                                        h: ov.h,
+                                        original_rgba: Arc::clone(&rgba),
+                                        raw_mask: None,
+                                        masked_rgba: None,
+                                    });
+                                    self.set_preview_display(&ctx, ov.w, ov.h, rgba);
+                                }
                             }
                             if let Some(ck) = rt
                                 .tracks
@@ -1525,37 +1594,50 @@ impl AssetPrepState {
             }
 
             ui.horizontal(|ui| {
-                ui.checkbox(&mut self.chroma.enabled, "Enable Chroma Key");
-                ui.label("Key color:");
+                ui.checkbox(&mut self.chroma.enabled, tr(lang, TextKey::AiEnableChromaCheck));
+                ui.label(tr(lang, TextKey::AiKeyColorLabel));
                 ui.color_edit_button_rgb(&mut self.chroma.color);
                 if ui
-                    .selectable_label(self.eyedropper, "Eyedropper")
-                    .on_hover_text("Клик по изображению ниже выбирает цвет хромакея")
+                    .selectable_label(self.eyedropper, tr(lang, TextKey::AiEyedropperBtn))
+                    .on_hover_text(tr(lang, TextKey::AiEyedropperHover))
                     .clicked()
                 {
                     self.eyedropper = !self.eyedropper;
                 }
             });
 
-            ui.add(egui::Slider::new(&mut self.chroma.similarity, 0.01..=0.65).text("Similarity"));
-            ui.add(egui::Slider::new(&mut self.chroma.smoothness, 0.01..=0.50).text("Smoothness"));
-            ui.add(egui::Slider::new(&mut self.chroma.despill, 0.0..=1.0).text("Despill"));
+            ui.add(
+                egui::Slider::new(&mut self.chroma.similarity, 0.01..=0.65)
+                    .text(tr(lang, TextKey::AiSimilaritySlider)),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.chroma.smoothness, 0.01..=0.50)
+                    .text(tr(lang, TextKey::AiSmoothnessSlider)),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.chroma.despill, 0.0..=1.0)
+                    .text(tr(lang, TextKey::AiDespillSlider)),
+            );
 
             if let Some(rt) = runtime {
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
                             self.selected_track < rt.tracks.len(),
-                            egui::Button::new("Apply Live to Track"),
+                            egui::Button::new(tr(lang, TextKey::AiApplyLiveTrackBtn)),
                         )
                         .clicked()
                     {
-                        if let Some(tr) = rt.tracks.get_mut(self.selected_track) {
-                            tr.chroma_key = Some(self.chroma);
+                        if let Some(tr_item) = rt.tracks.get_mut(self.selected_track) {
+                            tr_item.chroma_key = Some(self.chroma);
                             self.status = Some((
                                 false,
                                 format!(
-                                    "Applied Chroma Key live to track #{}",
+                                    "{} #{}",
+                                    lang.pick(
+                                        "Applied Chroma Key live to track",
+                                        "Chroma Key применён к треку"
+                                    ),
                                     self.selected_track
                                 ),
                             ));
@@ -1565,7 +1647,7 @@ impl AssetPrepState {
                     if ui
                         .add_enabled(
                             current_pack_path.is_some() && self.selected_track < rt.tracks.len(),
-                            egui::Button::new("Save Chroma Key to .mdaa"),
+                            egui::Button::new(tr(lang, TextKey::AiSaveChromaMdaaBtn)),
                         )
                         .clicked()
                     {
@@ -1586,7 +1668,11 @@ impl AssetPrepState {
                                     self.status = Some((
                                         false,
                                         format!(
-                                            "Saved chroma_key for track #{} into {}",
+                                            "{} #{} -> {}",
+                                            lang.pick(
+                                                "Saved chroma_key for track",
+                                                "Chroma Key сохранён для трека"
+                                            ),
                                             self.selected_track,
                                             saved.display()
                                         ),
@@ -1594,8 +1680,16 @@ impl AssetPrepState {
                                     *reload_pack = Some(saved);
                                 }
                                 Err(err) => {
-                                    self.status =
-                                        Some((true, format!("Save chroma failed: {err:#}")));
+                                    self.status = Some((
+                                        true,
+                                        format!(
+                                            "{}: {err:#}",
+                                            lang.pick(
+                                                "Save chroma failed",
+                                                "Ошибка сохранения Chroma Key"
+                                            )
+                                        ),
+                                    ));
                                 }
                             }
                         }
@@ -1607,7 +1701,7 @@ impl AssetPrepState {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .small_button("−")
-                    .on_hover_text("Уменьшить масштаб")
+                    .on_hover_text(tr(lang, TextKey::AiZoomOutHover))
                     .clicked()
                 {
                     self.preview_zoom = (self.preview_zoom / 1.25).clamp(0.25, 16.0);
@@ -1620,36 +1714,36 @@ impl AssetPrepState {
                 );
                 if ui
                     .small_button("+")
-                    .on_hover_text("Увеличить масштаб")
+                    .on_hover_text(tr(lang, TextKey::AiZoomInHover))
                     .clicked()
                 {
                     self.preview_zoom = (self.preview_zoom * 1.25).clamp(0.25, 16.0);
                 }
                 if ui
                     .small_button("Fit")
-                    .on_hover_text("Сбросить масштаб и позицию")
+                    .on_hover_text(tr(lang, TextKey::AiFitHover))
                     .clicked()
                 {
                     self.reset_preview_view();
                 }
 
                 ui.separator();
-                ui.label(RichText::new("Фон:").small().color(DIM));
+                ui.label(RichText::new(tr(lang, TextKey::AiBgLabel)).small().color(DIM));
                 for bg in [
                     PreviewBackground::Checkerboard,
                     PreviewBackground::Black,
                     PreviewBackground::White,
                     PreviewBackground::Green,
                 ] {
-                    ui.selectable_value(&mut self.preview_bg, bg, bg.label());
+                    ui.selectable_value(&mut self.preview_bg, bg, bg.label(lang));
                 }
 
                 ui.separator();
-                let hold_btn = ui.button("До / После").on_hover_text(
-                    "Удерживайте кнопку, чтобы увидеть оригинальный необработанный кадр",
-                );
+                let hold_btn = ui
+                    .button(tr(lang, TextKey::AiBeforeAfterBtn))
+                    .on_hover_text(tr(lang, TextKey::AiBeforeAfterHover));
                 self.compare_hold_before = hold_btn.is_pointer_button_down_on();
-                ui.checkbox(&mut self.compare_toggle_before, "Оригинал");
+                ui.checkbox(&mut self.compare_toggle_before, tr(lang, TextKey::AiOriginalCheck));
             });
 
             let show_original = self.compare_hold_before || self.compare_toggle_before;
@@ -1771,7 +1865,7 @@ impl AssetPrepState {
                     painter.text(
                         canvas.left_top() + Vec2::new(8.0, 6.0),
                         egui::Align2::LEFT_TOP,
-                        "ДО (ОРИГИНАЛ)",
+                        tr(lang, TextKey::AiBeforeOverlay),
                         egui::FontId::proportional(12.0),
                         AMBER,
                     );
@@ -1792,17 +1886,15 @@ impl AssetPrepState {
                 painter.text(
                     canvas.center(),
                     egui::Align2::CENTER_CENTER,
-                    "Выберите медиафайл или загрузите кадр трека для превью",
+                    tr(lang, TextKey::AiPreviewEmptyCanvas),
                     egui::FontId::proportional(13.0),
                     DIM,
                 );
             }
             ui.label(
-                RichText::new(
-                    "Колесо: зум · Перетаскивание / СКМ / ПКМ: сдвиг · Двойной клик / Fit: сброс",
-                )
-                .small()
-                .color(DIM),
+                RichText::new(tr(lang, TextKey::AiPreviewControlsHint))
+                    .small()
+                    .color(DIM),
             );
         });
     }

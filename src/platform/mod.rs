@@ -10,7 +10,6 @@ pub mod wgpu_renderer;
 #[cfg(target_os = "windows")]
 pub mod windows_overlay;
 
-use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -65,14 +64,62 @@ impl From<&ChromaKeyCfg> for ChromaKeyParams {
 pub struct OverlayFrameData {
     pub w: u32,
     pub h: u32,
-    pub rgba: Arc<[u8]>,
+    pub lz4_compressed: Arc<[u8]>,
     pub delay_ms: u32,
     pub mask: AlphaMask,
 }
 
-type OverlayTextureCache = Arc<Mutex<HashMap<(u64, usize, usize), egui::TextureHandle>>>;
+impl OverlayFrameData {
+    pub fn from_rgba(w: u32, h: u32, rgba: &[u8], delay_ms: u32, mask: AlphaMask) -> Self {
+        Self {
+            w,
+            h,
+            lz4_compressed: Arc::from(lz4_flex::block::compress(rgba)),
+            delay_ms,
+            mask,
+        }
+    }
 
-/// Shared CPU frame + alpha-mask + lazy `egui` texture cache for one asset.
+    pub fn expected_rgba_len(&self) -> usize {
+        (self.w as usize)
+            .saturating_mul(self.h as usize)
+            .saturating_mul(4)
+    }
+
+    pub fn decompress_into(&self, dst: &mut Vec<u8>) -> bool {
+        let expected = self.expected_rgba_len();
+        if expected == 0 {
+            dst.clear();
+            return false;
+        }
+        dst.resize(expected, 0);
+        matches!(
+            lz4_flex::block::decompress_into(&self.lz4_compressed, dst),
+            Ok(written) if written == expected
+        )
+    }
+
+    pub fn decompress_rgba(&self) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        if self.decompress_into(&mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Default)]
+struct OverlayTextureState {
+    generation: u64,
+    frame_idx: Option<usize>,
+    texture: Option<egui::TextureHandle>,
+    scratch_rgba: Vec<u8>,
+}
+
+type OverlayTextureCache = Arc<Mutex<OverlayTextureState>>;
+
+/// Shared CPU frame + alpha-mask + single-texture `egui` cache for one asset.
 #[derive(Clone)]
 pub struct OverlayAssetFrames {
     pub frames: Vec<OverlayFrameData>,
@@ -90,26 +137,31 @@ impl OverlayAssetFrames {
         Self {
             frames,
             timing,
-            egui_textures: Arc::new(Mutex::new(HashMap::new())),
+            egui_textures: Arc::new(Mutex::new(OverlayTextureState::default())),
         }
     }
 
     pub fn from_raw(raw: &RawAsset) -> Self {
+        let mut scratch = Vec::new();
         let frames: Vec<OverlayFrameData> = raw
             .frames
             .iter()
             .map(|f| {
-                let mask = AlphaMask::from_rgba(
-                    f.w,
-                    f.h,
-                    &f.rgba,
-                    DEFAULT_ALPHA_THRESHOLD,
-                    DEFAULT_MASK_BLOCK,
-                );
+                let mask = if f.decompress_into(&mut scratch).is_ok() {
+                    AlphaMask::from_rgba(
+                        f.w,
+                        f.h,
+                        &scratch,
+                        DEFAULT_ALPHA_THRESHOLD,
+                        DEFAULT_MASK_BLOCK,
+                    )
+                } else {
+                    AlphaMask::from_rgba(f.w, f.h, &[], DEFAULT_ALPHA_THRESHOLD, DEFAULT_MASK_BLOCK)
+                };
                 OverlayFrameData {
                     w: f.w,
                     h: f.h,
-                    rgba: Arc::from(f.rgba.as_slice()),
+                    lz4_compressed: Arc::from(f.lz4_compressed.as_slice()),
                     delay_ms: normalize_frame_delay_ms(f.delay_ms),
                     mask,
                 }
@@ -133,24 +185,42 @@ impl OverlayAssetFrames {
             return None;
         }
         let fi = frame_idx.min(self.frames.len() - 1);
-        let mut cache = self.egui_textures.lock().ok()?;
-        cache.retain(|&(g, _, _), _| g == generation);
-        if let Some(tex) = cache.get(&(generation, asset_idx, fi)) {
-            return Some(tex.clone());
+        let mut state = self.egui_textures.lock().ok()?;
+        if state.generation == generation && state.frame_idx == Some(fi) {
+            if let Some(tex) = &state.texture {
+                return Some(tex.clone());
+            }
         }
         let frame = &self.frames[fi];
         let w = frame.w as usize;
         let h = frame.h as usize;
-        if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
+        if w == 0 || h == 0 {
             return None;
         }
-        let image = egui::ColorImage::from_rgba_unmultiplied([w, h], &frame.rgba[..w * h * 4]);
+        let expected = w * h * 4;
+        let state_ref = &mut *state;
+        if !frame.decompress_into(&mut state_ref.scratch_rgba)
+            || state_ref.scratch_rgba.len() < expected
+        {
+            return None;
+        }
+        let image =
+            egui::ColorImage::from_rgba_unmultiplied([w, h], &state_ref.scratch_rgba[..expected]);
+        if state_ref.generation == generation {
+            if let Some(tex) = &mut state_ref.texture {
+                tex.set(image, egui::TextureOptions::LINEAR);
+                state_ref.frame_idx = Some(fi);
+                return Some(tex.clone());
+            }
+        }
         let handle = ctx.load_texture(
-            format!("ov-{generation}-{asset_idx}-{fi}"),
+            format!("ov-{generation}-{asset_idx}"),
             image,
             egui::TextureOptions::LINEAR,
         );
-        cache.insert((generation, asset_idx, fi), handle.clone());
+        state_ref.generation = generation;
+        state_ref.frame_idx = Some(fi);
+        state_ref.texture = Some(handle.clone());
         Some(handle)
     }
 }
@@ -439,12 +509,7 @@ mod tests {
             source: "test.gif".to_string(),
             frames: delays
                 .iter()
-                .map(|&d| AssetFrame {
-                    w: 16,
-                    h: 16,
-                    rgba: vec![255; 16 * 16 * 4],
-                    delay_ms: d,
-                })
+                .map(|&d| AssetFrame::from_rgba(16, 16, &vec![255; 16 * 16 * 4], d))
                 .collect(),
         }
     }

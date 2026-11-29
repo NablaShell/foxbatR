@@ -76,6 +76,9 @@ impl Default for MattingConfig {
     }
 }
 
+/// Decoded RGBA8 animation frame (alias of [`ProcessedFrame`]).
+pub type AnimationFrame = ProcessedFrame;
+
 /// Decoded single frame + total-frame estimate for instant live-preview scrubbing.
 #[derive(Debug, Clone)]
 pub struct PreviewFrameDecode {
@@ -677,15 +680,393 @@ pub fn auto_crop_media_to_asset(
     Ok((asset, crop))
 }
 
+const APNG_MAX_INPUT_BYTES: usize = 1024 * 1024 * 1024;
+const APNG_MAX_FRAMES: usize = 4096;
+const APNG_MAX_SIDE: u32 = 8192;
+const APNG_MAX_DECODED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const APNG_AUTO_DOWNSCALE_MAX_SIDE: u32 = 1024;
+
+/// Compute proportional dimensions clamped so `max(w, h) <= max_side`.
+#[inline]
+pub fn scaled_dimensions_max_side(w: u32, h: u32, max_side: u32) -> (u32, u32) {
+    if max_side == 0 || (w <= max_side && h <= max_side) {
+        return (w, h);
+    }
+    if w >= h {
+        let nh = ((h as u64 * max_side as u64) / (w as u64).max(1)).max(1) as u32;
+        (max_side, nh)
+    } else {
+        let nw = ((w as u64 * max_side as u64) / (h as u64).max(1)).max(1) as u32;
+        (nw, max_side)
+    }
+}
+
+/// Downscale an RGBA8 buffer proportionally if either side exceeds `max_side`.
+pub fn downscale_rgba_max_side_ref(rgba: &[u8], w: u32, h: u32, max_side: u32) -> (u32, u32, Vec<u8>) {
+    if w == 0 || h == 0 || max_side == 0 || (w <= max_side && h <= max_side) {
+        return (w, h, rgba.to_vec());
+    }
+    let (new_w, new_h) = scaled_dimensions_max_side(w, h, max_side);
+    if let Ok(src_img) =
+        fast_image_resize::images::ImageRef::new(w, h, rgba, fast_image_resize::PixelType::U8x4)
+    {
+        let mut dst_img = fast_image_resize::images::Image::new(
+            new_w,
+            new_h,
+            fast_image_resize::PixelType::U8x4,
+        );
+        let mut resizer = Resizer::new();
+        let opts = fast_image_resize::ResizeOptions::new().resize_alg(
+            fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Lanczos3),
+        );
+        if resizer.resize(&src_img, &mut dst_img, &opts).is_ok() {
+            return (new_w, new_h, dst_img.into_vec());
+        }
+    }
+    if let Some(img) = image::RgbaImage::from_raw(w, h, rgba.to_vec()) {
+        let resized =
+            image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Lanczos3);
+        return (new_w, new_h, resized.into_raw());
+    }
+    (w, h, rgba.to_vec())
+}
+
+/// Downscale an owned RGBA8 buffer proportionally if either side exceeds `max_side`.
+pub fn downscale_rgba_max_side(rgba: Vec<u8>, w: u32, h: u32, max_side: u32) -> (u32, u32, Vec<u8>) {
+    if w == 0 || h == 0 || max_side == 0 || (w <= max_side && h <= max_side) {
+        return (w, h, rgba);
+    }
+    downscale_rgba_max_side_ref(&rgba, w, h, max_side)
+}
+
+fn is_png_signature(bytes: &[u8]) -> bool {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    bytes.len() >= PNG_SIG.len() && &bytes[..PNG_SIG.len()] == PNG_SIG
+}
+
+fn apng_frame_delay(delay_num: u16, delay_den: u16) -> Duration {
+    if delay_num == 0 {
+        return Duration::from_millis(100);
+    }
+    let den = if delay_den == 0 { 100u128 } else { delay_den as u128 };
+    let ms = ((delay_num as u128 * 1000 + den / 2) / den).max(10) as u64;
+    Duration::from_millis(ms)
+}
+
+/// Return `true` when `path` is a `.png`/`.apng` file whose PNG header carries
+/// an `acTL` animation control chunk (`animation_control().is_some()`).
+pub fn is_animated_apng_file(path: &Path) -> bool {
+    let ext = media_extension(path);
+    if ext != "apng" && ext != "png" {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let decoder = png::Decoder::new(BufReader::new(file));
+    decoder
+        .read_info()
+        .map(|reader| reader.info().animation_control().is_some())
+        .unwrap_or(false)
+}
+
+#[inline]
+fn png_pixel_to_rgba8(row: &[u8], pixel_idx: usize, color_type: png::ColorType) -> Result<[u8; 4]> {
+    let px = match color_type {
+        png::ColorType::Rgba => {
+            let off = pixel_idx * 4;
+            [row[off], row[off + 1], row[off + 2], row[off + 3]]
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let off = pixel_idx * 2;
+            let g = row[off];
+            [g, g, g, row[off + 1]]
+        }
+        png::ColorType::Rgb => {
+            let off = pixel_idx * 3;
+            [row[off], row[off + 1], row[off + 2], 255]
+        }
+        png::ColorType::Grayscale => {
+            let g = row[pixel_idx];
+            [g, g, g, 255]
+        }
+        png::ColorType::Indexed => {
+            return Err(anyhow!("unexpected unexpanded Indexed PNG output"));
+        }
+    };
+    Ok(px)
+}
+
+#[inline]
+fn blend_over_rgba8(dst: &mut [u8], src: [u8; 4]) {
+    let sa = src[3];
+    if sa == 255 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    if sa == 0 {
+        return;
+    }
+    let da = dst[3];
+    if da == 0 {
+        dst.copy_from_slice(&src);
+        return;
+    }
+    let sa_f = sa as f32 / 255.0;
+    let da_f = da as f32 / 255.0;
+    let inv_sa = 1.0 - sa_f;
+    let out_a = sa_f + da_f * inv_sa;
+    if out_a <= 0.0 {
+        dst.copy_from_slice(&[0, 0, 0, 0]);
+        return;
+    }
+    for c in 0..3 {
+        let blended = (src[c] as f32 * sa_f + dst[c] as f32 * da_f * inv_sa) / out_a;
+        dst[c] = blended.round().clamp(0.0, 255.0) as u8;
+    }
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+fn clear_canvas_rect(canvas: &mut [u8], canvas_w: u32, x: u32, y: u32, w: u32, h: u32) {
+    let row_bytes = w as usize * 4;
+    for sy in 0..h {
+        let off = ((y + sy) as usize * canvas_w as usize + x as usize) * 4;
+        canvas[off..off + row_bytes].fill(0);
+    }
+}
+
+fn copy_canvas_rect(dst: &mut [u8], src: &[u8], canvas_w: u32, x: u32, y: u32, w: u32, h: u32) {
+    let row_bytes = w as usize * 4;
+    for sy in 0..h {
+        let off = ((y + sy) as usize * canvas_w as usize + x as usize) * 4;
+        dst[off..off + row_bytes].copy_from_slice(&src[off..off + row_bytes]);
+    }
+}
+
+/// Decode an APNG byte stream into full-canvas RGBA8 frames with frame timings.
+///
+/// Returns `Ok(Vec::new())` when the PNG carries no `acTL` animation control chunk,
+/// allowing callers to keep their fast static-image loading path.
+pub fn decode_apng_frames(bytes: &[u8]) -> Result<Vec<AnimationFrame>> {
+    if bytes.len() > APNG_MAX_INPUT_BYTES {
+        return Err(anyhow!(
+            "APNG input is too large ({} bytes, limit {APNG_MAX_INPUT_BYTES})",
+            bytes.len()
+        ));
+    }
+    decode_apng_frames_from_reader(Cursor::new(bytes))
+}
+
+/// Stream-decode an APNG file from disk via `BufReader` without loading the
+/// compressed file into a `Vec<u8>`.
+pub fn decode_apng_frames_from_path(path: &Path) -> Result<Vec<AnimationFrame>> {
+    let meta = std::fs::metadata(path).with_context(|| format!("stat {}", path.display()))?;
+    if meta.len() > APNG_MAX_INPUT_BYTES as u64 {
+        return Err(anyhow!(
+            "APNG input {} is too large ({} bytes, limit {APNG_MAX_INPUT_BYTES})",
+            path.display(),
+            meta.len()
+        ));
+    }
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    decode_apng_frames_from_reader(BufReader::new(file))
+}
+
+/// Stream-decode an APNG from any `BufRead + Seek` reader, auto-downscaling
+/// frames larger than 1024 px on their longest side.
+pub fn decode_apng_frames_from_reader<R: std::io::BufRead + std::io::Seek>(
+    stream: R,
+) -> Result<Vec<AnimationFrame>> {
+    let mut decoder = png::Decoder::new(stream);
+    decoder.set_transformations(
+        png::Transformations::EXPAND
+            | png::Transformations::STRIP_16
+            | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().context("invalid PNG header")?;
+
+    let (actl, canvas_w, canvas_h, interlaced, has_default_thumbnail) = {
+        let info = reader.info();
+        let Some(actl) = info.animation_control().copied() else {
+            return Ok(Vec::new());
+        };
+        (
+            actl,
+            info.width,
+            info.height,
+            info.interlaced,
+            info.frame_control().is_none(),
+        )
+    };
+
+    if actl.num_frames == 0 {
+        return Ok(Vec::new());
+    }
+    if canvas_w == 0 || canvas_h == 0 || canvas_w > APNG_MAX_SIDE || canvas_h > APNG_MAX_SIDE {
+        return Err(anyhow!(
+            "unsupported APNG dimensions {canvas_w}x{canvas_h}"
+        ));
+    }
+    let num_frames = actl.num_frames as usize;
+    if num_frames > APNG_MAX_FRAMES {
+        return Err(anyhow!(
+            "APNG has {num_frames} frames, exceeding limit {APNG_MAX_FRAMES}"
+        ));
+    }
+
+    let canvas_bytes = (canvas_w as u64)
+        .checked_mul(canvas_h as u64)
+        .and_then(|v| v.checked_mul(4))
+        .context("APNG canvas size overflow")?;
+    let (out_w, out_h) = scaled_dimensions_max_side(canvas_w, canvas_h, APNG_AUTO_DOWNSCALE_MAX_SIDE);
+    let out_frame_bytes = (out_w as u64)
+        .checked_mul(out_h as u64)
+        .and_then(|v| v.checked_mul(4))
+        .context("APNG output frame size overflow")?;
+    let total_decoded_bytes = out_frame_bytes
+        .checked_mul(num_frames as u64)
+        .context("APNG total decoded size overflow")?;
+    if total_decoded_bytes > APNG_MAX_DECODED_BYTES {
+        return Err(anyhow!(
+            "APNG decoded frames exceed the {APNG_MAX_DECODED_BYTES}-byte limit"
+        ));
+    }
+
+    let raw_buf_len = reader
+        .output_buffer_size()
+        .context("APNG output buffer size overflow")?;
+    let mut raw_buf = vec![0u8; raw_buf_len];
+
+    if has_default_thumbnail {
+        reader
+            .next_frame(&mut raw_buf)
+            .context("failed to skip APNG default thumbnail image")?;
+    }
+
+    let mut canvas = vec![0u8; canvas_bytes as usize];
+    let mut prev_canvas: Vec<u8> = Vec::new();
+    let mut frames = Vec::with_capacity(num_frames);
+
+    for frame_idx in 0..num_frames {
+        let out_info = reader
+            .next_frame(&mut raw_buf)
+            .with_context(|| format!("failed to decode APNG frame {frame_idx}"))?;
+        let fc = *reader
+            .info()
+            .frame_control()
+            .with_context(|| format!("missing fcTL chunk for APNG frame {frame_idx}"))?;
+
+        let sub_w = fc.width;
+        let sub_h = fc.height;
+        let x_off = fc.x_offset;
+        let y_off = fc.y_offset;
+        if sub_w == 0
+            || sub_h == 0
+            || x_off.checked_add(sub_w).is_none_or(|end| end > canvas_w)
+            || y_off.checked_add(sub_h).is_none_or(|end| end > canvas_h)
+        {
+            return Err(anyhow!(
+                "APNG frame {frame_idx} rect ({x_off},{y_off} {sub_w}x{sub_h}) exceeds canvas {canvas_w}x{canvas_h}"
+            ));
+        }
+        if out_info.width != sub_w || out_info.height != sub_h {
+            return Err(anyhow!(
+                "APNG frame {frame_idx} output dimensions {}x{} do not match fcTL {sub_w}x{sub_h}",
+                out_info.width,
+                out_info.height
+            ));
+        }
+
+        if fc.dispose_op == png::DisposeOp::Previous {
+            if prev_canvas.is_empty() {
+                prev_canvas.resize(canvas.len(), 0);
+            }
+            prev_canvas.copy_from_slice(&canvas);
+        }
+
+        let channels = out_info.color_type.samples();
+        let row_stride = if interlaced {
+            (canvas_w as usize) * channels
+        } else {
+            out_info.line_size
+        };
+        let min_row_bytes = (sub_w as usize) * channels;
+        if (sub_h as usize)
+            .checked_sub(1)
+            .and_then(|rows| rows.checked_mul(row_stride))
+            .and_then(|base| base.checked_add(min_row_bytes))
+            .is_none_or(|needed| needed > raw_buf.len())
+        {
+            return Err(anyhow!("APNG frame {frame_idx} buffer is truncated"));
+        }
+
+        for sy in 0..sub_h {
+            let src_row = &raw_buf[sy as usize * row_stride..];
+            let dst_y = (y_off + sy) as usize;
+            for sx in 0..sub_w {
+                let px = png_pixel_to_rgba8(src_row, sx as usize, out_info.color_type)?;
+                let dst_x = (x_off + sx) as usize;
+                let dst_off = (dst_y * canvas_w as usize + dst_x) * 4;
+                match fc.blend_op {
+                    png::BlendOp::Source => {
+                        canvas[dst_off..dst_off + 4].copy_from_slice(&px);
+                    }
+                    png::BlendOp::Over => {
+                        blend_over_rgba8(&mut canvas[dst_off..dst_off + 4], px);
+                    }
+                }
+            }
+        }
+
+        let delay_ms = apng_frame_delay(fc.delay_num, fc.delay_den)
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        let (frame_w, frame_h, frame_rgba) = if canvas_w > APNG_AUTO_DOWNSCALE_MAX_SIDE
+            || canvas_h > APNG_AUTO_DOWNSCALE_MAX_SIDE
+        {
+            downscale_rgba_max_side_ref(&canvas, canvas_w, canvas_h, APNG_AUTO_DOWNSCALE_MAX_SIDE)
+        } else {
+            (canvas_w, canvas_h, canvas.clone())
+        };
+        frames.push(AnimationFrame {
+            w: frame_w,
+            h: frame_h,
+            rgba: frame_rgba,
+            delay_ms,
+        });
+
+        match fc.dispose_op {
+            png::DisposeOp::None => {}
+            png::DisposeOp::Background => {
+                clear_canvas_rect(&mut canvas, canvas_w, x_off, y_off, sub_w, sub_h);
+            }
+            png::DisposeOp::Previous => {
+                copy_canvas_rect(
+                    &mut canvas,
+                    &prev_canvas,
+                    canvas_w,
+                    x_off,
+                    y_off,
+                    sub_w,
+                    sub_h,
+                );
+            }
+        }
+    }
+
+    Ok(frames)
+}
+
 /// Decode WebP (static or animated) bytes cleanly using `libwebp`, preserving transparent borders.
 ///
 /// Bounds are enforced for untrusted media: input size, frame dimensions,
 /// frame count and total decoded pixel memory.
 pub fn decode_webp_bytes(bytes: &[u8]) -> Result<Vec<ProcessedFrame>> {
-    const MAX_INPUT_BYTES: usize = 256 * 1024 * 1024;
+    const MAX_INPUT_BYTES: usize = 1024 * 1024 * 1024;
     const MAX_FRAMES: usize = 4096;
     const MAX_SIDE: u32 = 8192;
-    const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_DECODED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+    const AUTO_DOWNSCALE_MAX_SIDE: u32 = 1024;
 
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(anyhow!(
@@ -717,8 +1098,18 @@ pub fn decode_webp_bytes(bytes: &[u8]) -> Result<Vec<ProcessedFrame>> {
                     data.len()
                 ));
             }
+            let (out_w, out_h, out_rgba) = if w > AUTO_DOWNSCALE_MAX_SIDE || h > AUTO_DOWNSCALE_MAX_SIDE
+            {
+                downscale_rgba_max_side_ref(data, w, h, AUTO_DOWNSCALE_MAX_SIDE)
+            } else {
+                (w, h, data.to_vec())
+            };
+            let out_bytes = (out_w as u64)
+                .checked_mul(out_h as u64)
+                .and_then(|v| v.checked_mul(4))
+                .context("WebP output frame size overflow")?;
             total = total
-                .checked_add(expected)
+                .checked_add(out_bytes)
                 .context("WebP decoded size overflow")?;
             if total > MAX_DECODED_BYTES {
                 return Err(anyhow!(
@@ -734,9 +1125,9 @@ pub fn decode_webp_bytes(bytes: &[u8]) -> Result<Vec<ProcessedFrame>> {
             };
             prev_ts = ts;
             decoded.push(ProcessedFrame {
-                w,
-                h,
-                rgba: data.to_vec(),
+                w: out_w,
+                h: out_h,
+                rgba: out_rgba,
                 delay_ms: delay,
             });
         }
@@ -909,36 +1300,12 @@ fn is_video_extension(ext: &str) -> bool {
 }
 
 fn decode_image_frames(path: &Path, ext: &str) -> Result<Vec<ProcessedFrame>> {
-    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    if ext == "gif" {
-        let dec = image::codecs::gif::GifDecoder::new(Cursor::new(&bytes))?;
-        Ok(collect_image_frames(dec.into_frames().collect_frames()?))
-    } else if ext == "webp" {
-        decode_webp_bytes(&bytes)
-    } else if ext == "apng" || ext == "png" {
-        let dec = image::codecs::png::PngDecoder::new(Cursor::new(&bytes))?;
-        if dec.is_apng()? {
-            Ok(collect_image_frames(
-                dec.apng()?.into_frames().collect_frames()?,
-            ))
-        } else {
-            let rgba = image::load_from_memory(&bytes)?.to_rgba8();
-            Ok(vec![ProcessedFrame {
-                w: rgba.width(),
-                h: rgba.height(),
-                rgba: rgba.into_raw(),
-                delay_ms: 33,
-            }])
-        }
-    } else {
-        let rgba = image::load_from_memory(&bytes)?.to_rgba8();
-        Ok(vec![ProcessedFrame {
-            w: rgba.width(),
-            h: rgba.height(),
-            rgba: rgba.into_raw(),
-            delay_ms: 33,
-        }])
+    if ext == "mof" {
+        return crate::anim_decode::decode_animation_asset_from_path(path);
     }
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let hint = path.file_name().and_then(|n| n.to_str());
+    crate::anim_decode::decode_animation_asset(&bytes, hint)
 }
 
 fn send_decoded_frame(
@@ -1003,24 +1370,6 @@ fn count_webp_anmf_frames(bytes: &[u8]) -> Option<usize> {
         pos = pos.checked_add(8)?.checked_add(padded)?;
     }
     (count > 0).then_some(count)
-}
-
-fn count_apng_frames(bytes: &[u8]) -> Option<usize> {
-    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    if bytes.len() < 8 || &bytes[0..8] != PNG_SIG {
-        return None;
-    }
-    let mut pos = 8usize;
-    while pos + 12 <= bytes.len() {
-        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
-        let kind = &bytes[pos + 4..pos + 8];
-        if kind == b"acTL" && pos + 12 <= bytes.len() && len >= 4 {
-            let n = u32::from_be_bytes(bytes[pos + 8..pos + 12].try_into().ok()?) as usize;
-            return (n > 0).then_some(n);
-        }
-        pos = pos.checked_add(12)?.checked_add(len)?;
-    }
-    None
 }
 
 fn count_gif_frames(bytes: &[u8]) -> Option<usize> {
@@ -1181,32 +1530,30 @@ fn decode_media_stream(
     }
 
     if ext == "apng" || ext == "png" {
-        let dec = image::codecs::png::PngDecoder::new(Cursor::new(&bytes))?;
-        if dec.is_apng()? {
-            let total_hint = count_apng_frames(&bytes);
-            for (idx, frame_res) in dec.apng()?.into_frames().enumerate() {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
+        if is_png_signature(&bytes) {
+            let frames = decode_apng_frames(&bytes)?;
+            if !frames.is_empty() {
+                let total = frames.len();
+                for (idx, f) in frames.into_iter().enumerate() {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if !send_decoded_frame(
+                        tx,
+                        &mut resizer,
+                        preprocess_birefnet,
+                        idx,
+                        f.w,
+                        f.h,
+                        f.rgba,
+                        f.delay_ms,
+                        Some(total),
+                    )? {
+                        break;
+                    }
                 }
-                let frame = frame_res?;
-                let delay_ms = frame_delay_ms(&frame);
-                let buf = frame.into_buffer();
-                let (w, h) = (buf.width(), buf.height());
-                if !send_decoded_frame(
-                    tx,
-                    &mut resizer,
-                    preprocess_birefnet,
-                    idx,
-                    w,
-                    h,
-                    buf.into_raw(),
-                    delay_ms,
-                    total_hint,
-                )? {
-                    break;
-                }
+                return Ok(());
             }
-            return Ok(());
         }
     }
 
@@ -1224,22 +1571,6 @@ fn decode_media_stream(
         Some(1),
     )?;
     Ok(())
-}
-
-fn collect_image_frames(frames: Vec<image::Frame>) -> Vec<ProcessedFrame> {
-    frames
-        .into_iter()
-        .map(|f| {
-            let delay_ms = frame_delay_ms(&f);
-            let buf = f.into_buffer();
-            ProcessedFrame {
-                w: buf.width(),
-                h: buf.height(),
-                rgba: buf.into_raw(),
-                delay_ms,
-            }
-        })
-        .collect()
 }
 
 fn decode_video_stream(
@@ -1584,6 +1915,187 @@ mod tests {
         assert_eq!(asset.width, 14);
         assert_eq!(asset.height, 14);
         assert_eq!(asset.frame_count, 2);
+    }
+
+    #[test]
+    fn decodes_minimal_two_frame_apng_in_memory() {
+        let mut buf = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut buf, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_animated(2, 0).expect("set_animated");
+            encoder.set_frame_delay(1, 10).expect("set_frame_delay");
+            let mut writer = encoder.write_header().expect("write header");
+
+            let frame0 = [255, 0, 0, 128].repeat(4);
+            writer.write_image_data(&frame0).expect("write frame 0");
+
+            writer.set_frame_delay(5, 100).expect("set frame 1 delay");
+            let frame1 = [0, 255, 0, 0].repeat(4);
+            writer.write_image_data(&frame1).expect("write frame 1");
+            writer.finish().expect("finish apng");
+        }
+
+        let frames = decode_apng_frames(&buf).expect("decode 2-frame apng");
+        assert_eq!(frames.len(), 2);
+        assert_eq!((frames[0].w, frames[0].h), (2, 2));
+        assert_eq!((frames[1].w, frames[1].h), (2, 2));
+        assert_eq!(frames[0].delay(), Duration::from_millis(100));
+        assert_eq!(frames[1].delay(), Duration::from_millis(50));
+        assert_eq!(&frames[0].rgba[0..4], &[255, 0, 0, 128]);
+        assert_eq!(&frames[1].rgba[0..4], &[0, 255, 0, 0]);
+    }
+
+    #[test]
+    fn apng_decoder_handles_offsets_dispose_and_blend_ops() {
+        let mut buf = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut buf, 4, 4);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_animated(4, 0).expect("set_animated");
+            encoder.set_frame_delay(1, 20).expect("delay");
+            let mut writer = encoder.write_header().expect("header");
+
+            // Frame 0: full 4x4 opaque red, DisposeOp::None
+            writer
+                .set_dispose_op(png::DisposeOp::None)
+                .expect("dispose 0");
+            writer
+                .write_image_data(&[200, 0, 0, 255].repeat(16))
+                .expect("frame 0");
+
+            // Frame 1: 2x2 semi-transparent blue at (1,1), BlendOp::Over, DisposeOp::Previous
+            writer.set_frame_dimension(2, 2).expect("dim 1");
+            writer.set_frame_position(1, 1).expect("pos 1");
+            writer.set_blend_op(png::BlendOp::Over).expect("blend 1");
+            writer
+                .set_dispose_op(png::DisposeOp::Previous)
+                .expect("dispose 1");
+            writer
+                .set_frame_delay(3, 0) // 0 denominator -> 3/100s = 30ms
+                .expect("delay 1");
+            writer
+                .write_image_data(&[0, 0, 255, 128].repeat(4))
+                .expect("frame 1");
+
+            // Frame 2: 2x2 opaque green at (1,1), BlendOp::Source, DisposeOp::Background
+            writer.set_frame_dimension(2, 2).expect("dim 2");
+            writer.set_frame_position(1, 1).expect("pos 2");
+            writer.set_blend_op(png::BlendOp::Source).expect("blend 2");
+            writer
+                .set_dispose_op(png::DisposeOp::Background)
+                .expect("dispose 2");
+            writer.set_frame_delay(1, 25).expect("delay 2"); // 40ms
+            writer
+                .write_image_data(&[0, 255, 0, 255].repeat(4))
+                .expect("frame 2");
+
+            // Frame 3: 1x1 white at (0,0) -> (1,1) should now be cleared to transparent by frame 2's Background dispose
+            writer.set_frame_position(0, 0).expect("pos 3");
+            writer.set_frame_dimension(1, 1).expect("dim 3");
+            writer.set_blend_op(png::BlendOp::Source).expect("blend 3");
+            writer
+                .set_dispose_op(png::DisposeOp::None)
+                .expect("dispose 3");
+            writer.set_frame_delay(2, 25).expect("delay 3"); // 80ms
+            writer
+                .write_image_data(&[255, 255, 255, 255])
+                .expect("frame 3");
+
+            writer.finish().expect("finish");
+        }
+
+        let frames = decode_apng_frames(&buf).expect("decode apng");
+        assert_eq!(frames.len(), 4);
+        assert_eq!(
+            frames.iter().map(|f| f.delay_ms).collect::<Vec<_>>(),
+            vec![50, 30, 40, 80]
+        );
+
+        let px = |frame: &AnimationFrame, x: usize, y: usize| -> [u8; 4] {
+            let off = (y * 4 + x) * 4;
+            frame.rgba[off..off + 4].try_into().unwrap()
+        };
+
+        // Frame 1 blended semi-transparent blue over opaque red at (1,1), leaving (0,0) red.
+        assert_eq!(px(&frames[1], 0, 0), [200, 0, 0, 255]);
+        assert!(px(&frames[1], 1, 1)[2] > 100);
+        assert!(px(&frames[1], 1, 1)[0] > 80);
+
+        // Frame 2 replaced (1,1) with opaque green.
+        assert_eq!(px(&frames[2], 1, 1), [0, 255, 0, 255]);
+        assert_eq!(px(&frames[2], 0, 0), [200, 0, 0, 255]);
+
+        // Frame 3: (0,0) is white, (1,1) was cleared to transparent by frame 2's DisposeOp::Background,
+        // while (3,3) still retains frame 0's red.
+        assert_eq!(px(&frames[3], 0, 0), [255, 255, 255, 255]);
+        assert_eq!(px(&frames[3], 1, 1), [0, 0, 0, 0]);
+        assert_eq!(px(&frames[3], 3, 3), [200, 0, 0, 255]);
+    }
+
+    #[test]
+    fn static_png_returns_empty_from_apng_decoder() {
+        let mut buf = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut buf, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("header");
+            writer
+                .write_image_data(&[10, 20, 30, 255].repeat(4))
+                .expect("data");
+            writer.finish().expect("finish");
+        }
+        let frames = decode_apng_frames(&buf).expect("static png should succeed with empty vec");
+        assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn decodes_and_auto_crops_apng_with_alpha() {
+        let mut rgba0 = vec![0u8; 32 * 32 * 4];
+        let mut rgba1 = vec![0u8; 32 * 32 * 4];
+        for y in 10..20 {
+            for x in 12..22 {
+                let off = (y * 32 + x) * 4;
+                rgba0[off..off + 4].copy_from_slice(&[200, 120, 60, 255]);
+                rgba1[off..off + 4].copy_from_slice(&[80, 180, 220, 255]);
+            }
+        }
+        let mut apng = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut apng, 32, 32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_animated(2, 0).expect("set_animated");
+            encoder.set_frame_delay(1, 20).expect("delay");
+            let mut writer = encoder.write_header().expect("header");
+            writer.write_image_data(&rgba0).expect("frame 0");
+            writer.write_image_data(&rgba1).expect("frame 1");
+            writer.finish().expect("finish");
+        }
+        let tmp = std::env::temp_dir().join(format!("anima-ai-crop-{}.png", std::process::id()));
+        std::fs::write(&tmp, &apng).expect("write temp apng");
+
+        let (asset, crop) = auto_crop_media_to_asset(&tmp, OutputFormat::AnimatedWebP, 8, 2, 90.0)
+            .expect("auto crop apng");
+        let _ = std::fs::remove_file(&tmp);
+
+        let crop = crop.expect("crop rect present");
+        assert_eq!(
+            crop,
+            CropRect {
+                x: 10,
+                y: 8,
+                w: 14,
+                h: 14
+            }
+        );
+        assert_eq!(asset.width, 14);
+        assert_eq!(asset.height, 14);
+        assert_eq!(asset.frame_count, 2);
+        assert_eq!(asset.delays_ms, vec![50, 50]);
     }
 
     #[test]
