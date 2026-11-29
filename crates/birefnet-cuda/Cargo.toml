@@ -1,0 +1,23 @@
+[package]
+name = "birefnet-cuda"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Static-arena CUDA/cuBLAS FP16 inference runner for BiRefNet-ToonOut (sm_75)"
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0"
+cudarc = { version = "0.19.10", default-features = false, features = [
+    "std",
+    "driver",
+    "cublas",
+    "nvrtc",
+    "f16",
+    "fallback-dynamic-loading",
+    "cuda-version-from-build-system",
+    "fallback-latest",
+] }
+half = { version = "2", features = ["bytemuck"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

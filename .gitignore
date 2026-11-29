@@ -1,0 +1,38 @@
+# Build artifacts
+/target
+**/*.rs.bk
+
+# Model weights, compiled plans, and CUDA PTX artifacts
+*.onnx
+*.bpk
+*.bin
+*.ptx
+*.mpk
+/models
+/test
+
+# Temporary runtime/scene/settings files
+scene_state.json
+anima-runner-settings.json
+foxbat-settings.json
+*.tmp
+*.bak
+*.swp
+*.log
+
+# Secrets & environment files
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+secrets.*
+credentials.json
+
+# OS / IDE clutter
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

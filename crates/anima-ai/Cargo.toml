@@ -1,0 +1,43 @@
+[package]
+name = "anima-ai"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Isolated AI background-removal, post-processing, and asset-prep crate for anima-runner"
+license.workspace = true
+
+[features]
+default = ["wgpu", "birefnet-cuda"]
+wgpu = ["burn/wgpu", "burn/vulkan", "burn/persistence", "burn-store/wgpu", "dep:burn-wgpu"]
+cuda = ["burn/cuda", "burn/persistence", "burn-store/cuda", "dep:burn-cuda"]
+birefnet-cuda = ["dep:birefnet-cuda", "dep:cudarc", "dep:half"]
+
+[dependencies]
+anyhow = "1.0"
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+image = { version = "0.25", default-features = false, features = ["gif", "png", "jpeg", "webp"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+crossbeam-channel = "0.5"
+birefnet-cuda = { path = "../birefnet-cuda", optional = true }
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = [
+    "std",
+    "driver",
+    "cublas",
+    "nvrtc",
+    "f16",
+    "fallback-dynamic-loading",
+    "cuda-version-from-build-system",
+    "fallback-latest",
+] }
+half = { version = "2", optional = true, features = ["bytemuck"] }
+burn = { version = "0.22", default-features = false, features = ["std", "fusion", "store", "persistence", "cubecl"] }
+burn-store = { version = "0.22", default-features = false, features = ["std"] }
+burn-wgpu = { version = "0.22", default-features = false, optional = true, features = ["std", "fusion", "vulkan", "persistence"] }
+burn-cuda = { version = "0.22", default-features = false, optional = true, features = ["std", "fusion", "persistence"] }
+fast_image_resize = "5"
+webp-animation = "0.9"
+
+[build-dependencies]
+burn-onnx = "0.22"
